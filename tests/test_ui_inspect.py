@@ -164,7 +164,7 @@ def test_inspector_serves_basal_viz_for_a_bf16_model_and_stops(client):
 
 
 def test_stopping_inspector_drains_an_inflight_explanation(client, monkeypatch):
-    running, waiting, release, draining = (threading.Event() for _ in range(4))
+    running, waiting, release, draining, worker_exited = (threading.Event() for _ in range(5))
     original_stop = inspect.Inspector.stop
 
     def observed_stop(inspector):
@@ -185,39 +185,42 @@ def test_stopping_inspector_drains_an_inflight_explanation(client, monkeypatch):
 
             class Srv:
                 async def worker(self):
-                    running.set()
-                    await asyncio.to_thread(release.wait)
-                    self.answer.set_result({"answers": {}})
-                    await asyncio.sleep(3600)
+                    try:
+                        running.set()
+                        await asyncio.Event().wait()
+                    finally:
+                        worker_exited.set()
 
                 async def decide(self, body):
-                    self.answer = asyncio.get_running_loop().create_future()
                     waiting.set()
-                    return await asyncio.wait_for(self.answer, timeout=3)
+                    await asyncio.to_thread(release.wait)
+                    return {"answers": {}}
 
             self.srv = Srv()
 
     monkeypatch.setattr(inspect, "Explainer", SlowExplainer)
-    assert client.post("/api/inspect", json={"id": "mini"}).status_code == 202
-    assert running.wait(3)
     responses = {}
     explanation = threading.Thread(
         target=lambda: responses.update(explain=client.post("/viz/api/explain", json={"state": "s", "questions": {}}))
     )
     stop = threading.Thread(target=lambda: responses.update(stop=client.delete("/api/inspect")))
     try:
+        assert client.post("/api/inspect", json={"id": "mini"}).status_code == 202
+        assert running.wait(3)
         explanation.start()
         assert waiting.wait(3)
         stop.start()
         assert draining.wait(3)
         assert client.get("/api/inspect").json()["state"] == "idle"
-        assert stop.is_alive() and client.fleet.reserved["inspect"]
+        assert stop.is_alive() and client.fleet.reserved["inspect"] and not worker_exited.is_set()
     finally:
         release.set()
-        explanation.join(5)
+        if explanation.ident:
+            explanation.join(5)
         if stop.ident:
             stop.join(5)
     assert not explanation.is_alive() and not stop.is_alive()
+    assert worker_exited.is_set()
     assert responses["explain"].status_code == responses["stop"].status_code == 200
     assert client.fleet.reserved == {}
 
