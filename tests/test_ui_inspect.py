@@ -164,7 +164,20 @@ def test_inspector_serves_basal_viz_for_a_bf16_model_and_stops(client):
 
 
 def test_stopping_inspector_drains_an_inflight_explanation(client, monkeypatch):
-    waiting, release = threading.Event(), threading.Event()
+    running, waiting, release, draining = (threading.Event() for _ in range(4))
+    original_stop = inspect.Inspector.stop
+
+    def observed_stop(inspector):
+        original_wait = inspector.drained.wait
+
+        def wait(*args, **kwargs):
+            draining.set()
+            return original_wait(*args, **kwargs)
+
+        monkeypatch.setattr(inspector.drained, "wait", wait)
+        return original_stop(inspector)
+
+    monkeypatch.setattr(inspect.Inspector, "stop", observed_stop)
 
     class SlowExplainer(StubExplainer):
         def __init__(self, args):
@@ -172,8 +185,8 @@ def test_stopping_inspector_drains_an_inflight_explanation(client, monkeypatch):
 
             class Srv:
                 async def worker(self):
-                    while not release.is_set():
-                        await asyncio.sleep(0.01)
+                    running.set()
+                    await asyncio.to_thread(release.wait)
                     self.answer.set_result({"answers": {}})
                     await asyncio.sleep(3600)
 
@@ -186,7 +199,7 @@ def test_stopping_inspector_drains_an_inflight_explanation(client, monkeypatch):
 
     monkeypatch.setattr(inspect, "Explainer", SlowExplainer)
     assert client.post("/api/inspect", json={"id": "mini"}).status_code == 202
-    assert wait_ready(client)["state"] == "ready"
+    assert running.wait(3)
     responses = {}
     explanation = threading.Thread(
         target=lambda: responses.update(explain=client.post("/viz/api/explain", json={"state": "s", "questions": {}}))
@@ -196,9 +209,8 @@ def test_stopping_inspector_drains_an_inflight_explanation(client, monkeypatch):
         explanation.start()
         assert waiting.wait(3)
         stop.start()
-        deadline = time.monotonic() + 3
-        while client.get("/api/inspect").json()["state"] != "idle" and time.monotonic() < deadline:
-            time.sleep(0.01)
+        assert draining.wait(3)
+        assert client.get("/api/inspect").json()["state"] == "idle"
         assert stop.is_alive() and client.fleet.reserved["inspect"]
     finally:
         release.set()
@@ -212,13 +224,13 @@ def test_stopping_inspector_drains_an_inflight_explanation(client, monkeypatch):
 
 @pytest.mark.parametrize("phase", ["explain", "decide"])
 def test_cancelled_explanation_keeps_its_lease_until_engine_finishes(monkeypatch, phase):
-    entered, release = threading.Event(), threading.Event()
+    entered, release, draining = threading.Event(), threading.Event(), threading.Event()
 
     class SlowExplainer(StubExplainer):
         def explain(self, body):
             if phase == "explain":
                 entered.set()
-                assert release.wait(3)
+                release.wait()
             return super().explain(body)
 
         def __init__(self, args):
@@ -227,8 +239,7 @@ def test_cancelled_explanation_keeps_its_lease_until_engine_finishes(monkeypatch
             async def decide(body):
                 if phase == "decide":
                     entered.set()
-                    while not release.is_set():
-                        await asyncio.sleep(0.01)
+                    await asyncio.to_thread(release.wait)
                 return {"answers": {}}
 
             self.srv.decide = decide
@@ -237,20 +248,36 @@ def test_cancelled_explanation_keeps_its_lease_until_engine_finishes(monkeypatch
         inspector = inspect.Inspector()
         inspector.ex, inspector.state_name = SlowExplainer(type("Args", (), {"device": "cpu"})()), "ready"
         monkeypatch.setattr(inspector, "_free_engine_memory", lambda: None)
+        original_wait = inspector.drained.wait
+
+        def wait(*args, **kwargs):
+            draining.set()
+            return original_wait(*args, **kwargs)
+
+        monkeypatch.setattr(inspector.drained, "wait", wait)
         transport = httpx.ASGITransport(app=inspect.inspect_app(inspector, lambda: []))
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             request = asyncio.create_task(client.post("/api/explain", json={"state": "s", "questions": {}}))
+            stop = None
             try:
                 assert await asyncio.to_thread(entered.wait, 3)
                 request.cancel()
+                checkpoint = asyncio.get_running_loop().create_future()
+                asyncio.get_running_loop().call_soon(checkpoint.set_result, None)
+                await checkpoint
                 stop = asyncio.create_task(asyncio.to_thread(inspector.stop))
-                await asyncio.sleep(0.05)
+                assert await asyncio.to_thread(draining.wait, 3)
+                request.cancel()
+                checkpoint = asyncio.get_running_loop().create_future()
+                asyncio.get_running_loop().call_soon(checkpoint.set_result, None)
+                await checkpoint
                 assert not stop.done() and inspector.active == 1
             finally:
                 release.set()
-            with pytest.raises(asyncio.CancelledError):
-                await request
-            await asyncio.wait_for(stop, 3)
+                with pytest.raises(asyncio.CancelledError):
+                    await request
+                if stop is not None:
+                    await asyncio.wait_for(stop, 3)
             assert inspector.active == 0
 
     asyncio.run(check())
@@ -275,6 +302,47 @@ def test_request_body_does_not_hold_inspector_open(monkeypatch):
             await asyncio.wait_for(asyncio.to_thread(inspector.stop), 3)
             release.set()
             assert (await asyncio.wait_for(request, 3)).status_code == 503
+
+    asyncio.run(check())
+
+
+def test_slow_request_cannot_switch_to_a_replacement_inspector(monkeypatch):
+    called = []
+
+    class Recording(StubExplainer):
+        def explain(self, body):
+            called.append(self)
+            return super().explain(body)
+
+    monkeypatch.setattr(inspect, "Explainer", Recording)
+    monkeypatch.setattr(inspect.Inspector, "_free_engine_memory", staticmethod(lambda: None))
+
+    async def check():
+        entered, release = asyncio.Event(), asyncio.Event()
+        inspector = inspect.Inspector()
+        inspector.bind(asyncio.get_running_loop())
+        job = Job("inspect", BF16.id, BF16.id, LogBuffer())
+        await asyncio.to_thread(inspector.start, job, BF16, "/unused", HW)
+
+        async def body():
+            entered.set()
+            await release.wait()
+            yield b'{"state":"s","questions":{}}'
+
+        transport = httpx.ASGITransport(app=inspect.inspect_app(inspector, lambda: []))
+        try:
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                request = asyncio.create_task(client.post("/api/explain", content=body()))
+                try:
+                    await asyncio.wait_for(entered.wait(), 3)
+                    await asyncio.wait_for(asyncio.to_thread(inspector.stop), 3)
+                    await asyncio.to_thread(inspector.start, job, BF16, "/unused", HW)
+                finally:
+                    release.set()
+                assert (await asyncio.wait_for(request, 3)).status_code == 503
+                assert called == []
+        finally:
+            await asyncio.to_thread(inspector.stop)
 
     asyncio.run(check())
 

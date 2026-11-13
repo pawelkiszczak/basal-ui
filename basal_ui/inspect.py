@@ -40,6 +40,8 @@ def inspect_app(inspector, examples_fn, lifespan=None):
     from starlette.responses import FileResponse, JSONResponse
     from starlette.routing import Route
 
+    pending = set()
+
     def current():
         try:
             return inspector.explainer(), None
@@ -51,32 +53,36 @@ def inspect_app(inspector, examples_fn, lifespan=None):
         return unavailable or JSONResponse(ex.info)
 
     async def explain(request):
-        unavailable = current()[1]
-        if unavailable:
-            return unavailable
+        try:
+            generation = inspector.generation()
+        except RuntimeError as e:
+            return JSONResponse({"error": str(e)}, status_code=503)
         try:
             body = await request.json()
         except Exception as e:  # noqa: BLE001
             return JSONResponse({"error": str(e)}, status_code=http_status(e))
-        try:
-            with inspector.lease() as ex:
-                try:
 
-                    async def run():
-                        res = await asyncio.get_running_loop().run_in_executor(None, ex.explain, explained(body))
-                        return compare_served(res, await ex.srv.decide(body))
-
-                    task = asyncio.create_task(run())
+        async def run():
+            try:
+                with inspector.lease(generation) as ex:
                     try:
-                        result = await asyncio.shield(task)
-                    except asyncio.CancelledError:
-                        await task
-                        raise
-                    return JSONResponse(result)
-                except Exception as e:  # noqa: BLE001
-                    return JSONResponse({"error": str(e)}, status_code=http_status(e))
-        except RuntimeError as e:
-            return JSONResponse({"error": str(e)}, status_code=503)
+                        res = await asyncio.get_running_loop().run_in_executor(None, ex.explain, explained(body))
+                        return JSONResponse(compare_served(res, await ex.srv.decide(body)))
+                    except Exception as e:  # noqa: BLE001
+                        return JSONResponse({"error": str(e)}, status_code=http_status(e))
+            except RuntimeError as e:
+                return JSONResponse({"error": str(e)}, status_code=503)
+
+        task = asyncio.create_task(run())  # The work, not its cancellable HTTP caller, owns the lease.
+        pending.add(task)
+
+        def finished(done):
+            pending.discard(done)
+            if not done.cancelled():
+                done.exception()
+
+        task.add_done_callback(finished)
+        return await asyncio.shield(task)
 
     return Starlette(
         routes=[
@@ -156,9 +162,16 @@ class Inspector:
                 raise RuntimeError("no model is being inspected: start one in basal-ui's Inspect view")
             return self.ex
 
-    @contextmanager
-    def lease(self):
+    def generation(self):
         with self.lock:
+            self.explainer()
+            return self.gen
+
+    @contextmanager
+    def lease(self, generation):
+        with self.lock:
+            if generation != self.gen:
+                raise RuntimeError("the inspector changed while reading the request")
             ex = self.explainer()
             self.active += 1
         try:
