@@ -63,6 +63,38 @@ the hardware allows.
 A test that needs hardware or a model this machine does not have is skipped with the reason (for example the CUDA
 graph modes on Apple Silicon, thinking without vLLM, early exit without a CUDA GPU).
 
+## CPU-only Linux qualification remains open
+
+The [previous CPU attempt](https://github.com/pawelkiszczak/basal-ui/issues/3#issuecomment-6694081568) at
+`5a6195529e2cc7ae264815260c65e62f79993346` failed with **103 passed, 13 skipped and 16 failed** in 6077.77 s.
+Those results remain unchanged and do not qualify Linux for release.
+
+On 13 November 2026, follow-up diagnostics used an isolated OrbStack Debian 12 ARM64 container on an Apple M4 Max
+with 16 visible CPUs and 16,818,020,352 bytes RAM. Python was 3.13.18, Engine 2.5.1, Torch 2.14.1+cpu, Playwright
+1.64.1 and Chromium 156.0.8078.4; CUDA was unavailable. The primary was `Remek/basal-2.0-mini` BF16 at revision
+`b323802ffb795cb83d20e9d44692997fceaebca8`, weight SHA-256
+`b902691d00cdc97946f70bd9dccd4988adf06de123fa1865c0f1b316c033d744`. The source and original model cache were mounted
+read-only. These are focused diagnostics, not a full gate on a final source snapshot.
+
+The default CPU budget was 10,090,812,211 bytes, with 2,147,483,648 bytes kept free. The primary's estimated
+4,905,429,558 bytes plus a second same-sized BF16 instance exceeds the remaining budget; a simultaneous load of
+`Remek/basal-1.0-1.5B` returned HTTP 409 with that limit. Private calibration, Inspect and comparison instances also
+require their own reservations. The approved second fixture at revision `69c7c30c2c1954a714967e409367476bf07db0de`
+was downloaded into a task-owned cache, accepted by basal-ui and answered a CPU eager Decision after the primary was
+unloaded. Its weights SHA-256 is `6d763dfadebac7017d033e351ebedf4b86e2c7abc084ecb3451feb419e7750f8`. A direct
+over-context Decision was still running at 893 seconds and timed out at the diagnostic client's 900-second deadline.
+The app's forwarding deadline is 120 seconds; a safe general correction remains to be established. A short direct
+`compress` request took 31.31 s.
+
+An isolated CPU Inspect API test passed, and a real Chromium diagnostic exposed and then verified a fix for stopping
+Inspect during an in-flight explanation. The preset Save test also passed after synchronizing with the completed Save.
+A 390-pixel Dashboard font-loading experiment showed that late font changes can move the viewport, but the cause of
+the earlier 21-pixel shift was not recorded and remains unknown. The Dashboard polling test waits for fonts before
+measuring scroll position so a font swap is not mistaken for a polling change; its scroll and selection assertions
+are unchanged. A suitable environment for simultaneous models and a complete passing gate are still required. See
+[issue #3](https://github.com/pawelkiszczak/basal-ui/issues/3); ARM64 container diagnostics do not qualify bare-metal
+Linux, x86, Windows or CUDA.
+
 ## Stage gate, engine 2.5.1, 2026-11-02
 
 `stage` at [`9e96e4b`](https://github.com/pawelkiszczak/basal-ui/commit/9e96e4b) (merged

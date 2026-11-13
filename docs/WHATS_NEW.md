@@ -1,5 +1,7 @@
 # Unreleased
 
+- Keep Inspect's Engine and memory reservation until in-flight explanations finish when Inspect is stopped. This
+  prevents a stopped inspector from leaving an explanation and application shutdown waiting indefinitely.
 - basal-ui runs on engine releases `>=2.4.1,<2.6` and pins **2.5.1**; CI tests 2.4.1, 2.5.0 and 2.5.1. What 2.5
   adds is offered behind feature probes (`basal_ui/engine.py`), so 2.4.1 keeps working as before.
   [README](../README.md#supported-engine-range)

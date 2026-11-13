@@ -233,7 +233,7 @@ def create_app(
 
     if STATIC.is_dir():
         app.mount("/static", StaticFiles(directory=STATIC), name="static")
-    app.mount("/viz", inspect_app(inspector.explainer, examples))  # basal-viz for the Inspect view
+    app.mount("/viz", inspect_app(inspector, examples))  # basal-viz for the Inspect view
 
     @app.middleware("http")
     async def refuse_cross_origin(request: Request, call_next):

@@ -1566,6 +1566,7 @@ def test_dashboard_live_updates_preserve_scroll_and_copy_selection(page, ui, tex
     view(page, "dashboard")
     endpoint = page.locator("#trafficEndpoints code").filter(has_text="/api/decide")
     sync_api.expect(endpoint).to_be_visible()
+    page.evaluate("() => document.fonts.ready")  # Font swaps can move the viewport independently of traffic polling.
     endpoint.scroll_into_view_if_needed()
     endpoint.evaluate("""node => {
       const range = document.createRange(); range.selectNodeContents(node);

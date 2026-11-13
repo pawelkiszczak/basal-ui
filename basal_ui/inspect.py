@@ -6,6 +6,7 @@ import asyncio
 import gc
 import json
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -32,16 +33,16 @@ def explained(body):
     }
 
 
-def inspect_app(explainer_fn, examples_fn, lifespan=None):
+def inspect_app(inspector, examples_fn, lifespan=None):
     """basal-viz's page and API (/, /api/info, /api/examples, /api/explain, as basal-viz's main builds them).
-    explainer_fn() is the Explainer in use; RuntimeError when there is none yet: 503 on info and explain."""
+    The inspector supplies the Explainer in use; 503 on info and explain when there is none yet."""
     from starlette.applications import Starlette
     from starlette.responses import FileResponse, JSONResponse
     from starlette.routing import Route
 
     def current():
         try:
-            return explainer_fn(), None
+            return inspector.explainer(), None
         except RuntimeError as e:
             return None, JSONResponse({"error": str(e)}, status_code=503)
 
@@ -50,15 +51,32 @@ def inspect_app(explainer_fn, examples_fn, lifespan=None):
         return unavailable or JSONResponse(ex.info)
 
     async def explain(request):
-        ex, unavailable = current()
+        unavailable = current()[1]
         if unavailable:
             return unavailable
         try:
             body = await request.json()
-            res = await asyncio.get_running_loop().run_in_executor(None, ex.explain, explained(body))
-            return JSONResponse(compare_served(res, await ex.srv.decide(body)))
         except Exception as e:  # noqa: BLE001
             return JSONResponse({"error": str(e)}, status_code=http_status(e))
+        try:
+            with inspector.lease() as ex:
+                try:
+
+                    async def run():
+                        res = await asyncio.get_running_loop().run_in_executor(None, ex.explain, explained(body))
+                        return compare_served(res, await ex.srv.decide(body))
+
+                    task = asyncio.create_task(run())
+                    try:
+                        result = await asyncio.shield(task)
+                    except asyncio.CancelledError:
+                        await task
+                        raise
+                    return JSONResponse(result)
+                except Exception as e:  # noqa: BLE001
+                    return JSONResponse({"error": str(e)}, status_code=http_status(e))
+        except RuntimeError as e:
+            return JSONResponse({"error": str(e)}, status_code=503)
 
     return Starlette(
         routes=[
@@ -122,6 +140,9 @@ class Inspector:
         self.ex, self.model, self.state_name, self.error, self.calibration = None, None, "idle", None, None
         self.loop, self.worker, self.gen = None, None, 0
         self.lock = threading.RLock()
+        self.drained = threading.Condition(self.lock)
+        self.stop_lock = threading.Lock()
+        self.active = 0
         self.worker_done = threading.Event()
         self.worker_done.set()
 
@@ -134,6 +155,18 @@ class Inspector:
             if self.ex is None or self.state_name != "ready":
                 raise RuntimeError("no model is being inspected: start one in basal-ui's Inspect view")
             return self.ex
+
+    @contextmanager
+    def lease(self):
+        with self.lock:
+            ex = self.explainer()
+            self.active += 1
+        try:
+            yield ex
+        finally:
+            with self.drained:
+                self.active -= 1
+                self.drained.notify_all()
 
     def start(self, job, variant, local_dir, hw, calibration=None, orders=None, on_exit=None):
         """Load the Explainer and run its batching loop on the UI event loop."""
@@ -204,17 +237,20 @@ class Inspector:
             pass
 
     def stop(self):
-        with self.lock:
-            self.gen += 1
-            was_loading = self.state_name == "loading"
-            worker, self.worker = self.worker, None
-            self.ex, self.model, self.state_name, self.error, self.calibration = None, None, "idle", None, None
-            if worker is not None:
-                self.loop.call_soon_threadsafe(worker.cancel)
-        exited = worker is None or self.worker_done.wait(timeout=5)
-        if exited and not was_loading:
-            gc.collect()
-            self._free_engine_memory()
+        with self.stop_lock:
+            with self.drained:
+                self.gen += 1
+                was_loading = self.state_name == "loading"
+                worker, self.worker = self.worker, None
+                self.ex, self.model, self.state_name, self.error, self.calibration = None, None, "idle", None, None
+                while self.active:
+                    self.drained.wait()
+                if worker is not None:
+                    self.loop.call_soon_threadsafe(worker.cancel)
+            exited = worker is None or self.worker_done.wait(timeout=5)
+            if exited and not was_loading:
+                gc.collect()
+                self._free_engine_memory()
 
     def state(self) -> dict:
         """What the Playground's handoff compares with the served model: the engine, option orders and calibration."""

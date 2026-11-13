@@ -299,7 +299,7 @@ the MLX engine that serves them); with Engine 2.4.1, on other machines and for M
 shows them disabled with the reason. Gemma 4 basal-omni needs an engine whose basal-viz reads it (Engine 2.5.0,
 [rkinas/basal#75](https://github.com/rkinas/basal/pull/75)); on 2.4.1 the Inspect list shows it disabled with that
 reason. **Start** loads its own model copy into basal-ui's process (MPS on Apple Silicon, MLX for an MLX port, CUDA on
-NVIDIA, else the CPU; its memory is counted in the budget until **Stop**), with
+NVIDIA, else the CPU; its memory is counted in the budget until **Stop** has drained any in-flight explanations), with
 the shipped calibration or one fitted in basal-ui and the model's own option orders or 1 or 2, and the page appears
 below. basal-viz reads text only; requests carrying media are refused. **Inspect this decision** in the Playground
 sends the current request there (with `facts` and `lang`) and lists what differs from the served decision: other
