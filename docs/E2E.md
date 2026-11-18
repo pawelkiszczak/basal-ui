@@ -21,6 +21,25 @@ engines that machine has and lists the rest as skipped.
 Install the Engine extras for the host after syncing; `--extra e2e` installs Playwright, not MLX, media dependencies
 or another Engine backend. Keep subsequent test commands `--no-sync` so the prepared environment is reused.
 
+
+## Local issue 63 integration preview (2026-11-18)
+
+An offline, local-only Chromium gate ran on Apple M4 Max, macOS 27.0.1, Python 3.13.11, Engine 2.8.0,
+MLX 0.32.4 and Playwright 1.64.1. Cached `Remek/basal-2.0-mini` (revision
+`1fb226f19c9ba9f2053991081e6c4dfc7890de64`) and `Remek/basal-1.5-mini-MLX-fp4` (revision
+`28eb7bfff211f111dcd18bbb72f23fab546f7472`) supplied the real models. No model weights were downloaded.
+
+`make e2e ARGS='-q -rs --tb=short'` finished in 685 seconds: **151 passed, 4 failed, 4 skipped**. The run
+crossed a local frontend/test correction, so it is not an exact-head gate. A focused rerun passed all four cases
+covering named-card errors and the Engine's early load-option refusal. The remaining failures were the offline
+catalog having no non-inspectable variant for the Inspect refusal case, and the text server rejecting media before
+reaching the rank-specific media validation. Neither is a passing release gate. The skips were conformal kept
+thresholds (no compatible thresholds), Thinking (no matching 4.5B model/vLLM), early exit (no matching CUDA model),
+and pico MLX (no pico weights). No assertion or admission policy was disabled to obtain this result.
+
+This is local evidence only. It does not establish hosted CI, other hardware, a clean full E2E rerun, or closure of
+issues #64–#71; those issues remain open until their PRs merge.
+
 ## Models
 
 | Fixture | Picked | Used by |

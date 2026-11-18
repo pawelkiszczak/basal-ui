@@ -76,10 +76,17 @@ def test_invalid_unavailable_and_refused_combinations(ui, text_model):
         f"--mode {unavailable}:"
     )
     # basal-serve's own refusal reaches the model's row (on every engine: prefix cache with --deterministic)
-    ui.post("/api/restart", {"id": model_id, "options": {"deterministic": True, "prefix_cache": True}})
-    m = ui.wait_model(model_id)
-    assert m["state"] == "error" and "--prefix-cache" in m["error"]
-    assert ui.load(model_id)["state"] == "ready"
+    from basal import server
+
+    chosen = {"id": model_id, "options": {"deterministic": True, "prefix_cache": True}}
+    if hasattr(server, "serve_options"):
+        assert "--prefix-cache" in ui.detail("POST", "/api/restart", chosen, 400)
+        assert ui.model(model_id)["state"] == "ready"
+    else:
+        ui.post("/api/restart", chosen)
+        m = ui.wait_model(model_id)
+        assert m["state"] == "error" and "--prefix-cache" in m["error"]
+        assert ui.load(model_id)["state"] == "ready"
 
 
 def test_remembered_options_are_used_by_a_plain_load(ui, text_model):

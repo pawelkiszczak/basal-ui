@@ -1198,7 +1198,8 @@ function showQuestionErrors(detail, request) {
   const rankError=detail==='rank questions do not take media'||/^\d+ rank candidates in this request, more than the \d+ this server takes per request \(basal-serve --rank-max-candidates\)$/.test(detail)||detail==='a rank request is longer than the context (--context-overflow truncate would cut its list); lower chunk';
   document.querySelectorAll('.question').forEach(card=>{
     const name=$('.q-name',card).value, named=detail.startsWith(`question ${engineName(name)}:`);
-    if(named||(rankError&&request.questions?.[name]?.type==='rank')){const box=$('.q-error',card);box.textContent=detail;box.hidden=false;}
+    const cycle=detail.includes('cycle among')&&(detail.includes(engineName(name))||detail.includes(JSON.stringify(name)));
+    if(named||cycle||(rankError&&request.questions?.[name]?.type==='rank')){const box=$('.q-error',card);box.textContent=detail;box.hidden=false;}
   });
 }
 async function sendDecision() {
