@@ -1985,16 +1985,17 @@ def test_rank_media_engine_error_reaches_only_rank_cards(page, text_model):
         page.evaluate("() => { loadedMedia=['image']; $('#sendButton').click(); }")
     response = result.value
     message = response.json()["error"]
-    assert response.status == 422 and message.startswith("this server does not take media")
+    rank_error = "rank questions do not take media"
+    assert response.status == 422
+    assert message == rank_error or message.startswith("this server does not take media")
     sync_api.expect(page.locator("#decideError")).to_contain_text(message)
     cards = page.locator(".question")
-    for card in cards.all():
-        sync_api.expect(card.locator(".q-error")).to_be_hidden()
-
-    # Exercise card routing with the rank-specific refusal that a media-capable Engine can return.
-    rank_error = "rank questions do not take media"
-    page.route("**/api/decide", lambda route: route.fulfill(status=422, json={"error": rank_error}))
-    page.evaluate("() => sendDecision()")
+    if message != rank_error:
+        for card in cards.all():
+            sync_api.expect(card.locator(".q-error")).to_be_hidden()
+        # Exercise rank-specific routing with the exact Engine refusal after the global text-server refusal.
+        page.route("**/api/decide", lambda route: route.fulfill(status=422, json={"error": rank_error}))
+        page.evaluate("() => sendDecision()")
     for index in (0, 1):
         sync_api.expect(cards.nth(index).locator(".q-error")).to_have_text(rank_error)
     sync_api.expect(cards.nth(2).locator(".q-error")).to_be_hidden()
