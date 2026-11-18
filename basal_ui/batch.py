@@ -3,11 +3,11 @@ loaded model's private basal-serve; the answers go to a JSONL file, one line per
 to the child: they are not counted in the statistics or the history (as benchmarks)."""
 
 import json
-import tempfile
 import os
 import stat
 import subprocess
 import sys
+import tempfile
 from functools import lru_cache
 from itertools import combinations
 from pathlib import Path
@@ -65,11 +65,11 @@ def run_batch(
     output_path,
     concurrency=16,
     early_exit=None,
+    preset=None,
+    lang="auto",
     choice=None,
     stop_after=16,
     restart_supported=False,
-    preset=None,
-    lang="auto",
 ) -> dict:
     """The batch job: basal-run in its own process (it writes the output file at the end); a cancel stops it."""
     runner = fleet.ready(model_id)

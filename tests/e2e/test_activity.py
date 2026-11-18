@@ -335,6 +335,8 @@ def test_malformed_gates_open_without_rewriting_untouched_fields(page):
     target.locator('[data-dependency="source"]').check()
     assert page.evaluate("() => buildRequest().questions.target.depends_on") == ["source"]
     assert page.evaluate("() => buildRequest().questions.target.ask_if") == []
+
+
 def test_rank_feature_gate_matches_installed_engine(page, ui):
     supported = ui.get("/api/status")["features"]["rank"]
     test_pages.view(page, "playground")

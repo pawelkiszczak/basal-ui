@@ -1,7 +1,6 @@
 import json
-import sys
-
 import os
+import sys
 import time
 from pathlib import Path
 from types import ModuleType
@@ -302,6 +301,7 @@ def test_rank_passes_through_and_records_history_and_stats(client, child):
         "avg_best_prob": None,
     }
 
+
 def test_batch_choice_and_command(client, tmp_path, monkeypatch):
     from basal_ui import batch
 
@@ -366,20 +366,25 @@ def test_batch_failed_run_preserves_partial(client, tmp_path, monkeypatch, parti
             "concurrency": 16,
             "early_exit": None,
             "stop_after": 16,
+            "preset": None,
+            "lang": "auto",
         }
 
 
-def test_installed_engine_resumes_after_cancel(client, child, tmp_path):
+@pytest.mark.parametrize("preset", [False, True])
+def test_installed_engine_resumes_after_cancel(client, child, tmp_path, preset):
     from basal_ui import batch
 
     if not batch.capabilities()["restart"]:
         pytest.skip("installed Engine does not support Batch resume")
     child.gate.clear()
     source = tmp_path / "resume.jsonl"
-    source.write_text('{"state":"s","question":"q","options":["a","b"]}\n' * 4)
+    source.write_text(('{"state":"s"}\n' if preset else '{"state":"s","question":"q","options":["a","b"]}\n') * 4)
     out = tmp_path / "answers.jsonl"
     part = tmp_path / "answers.jsonl.part"
     body = {"id": "mini", "input": str(source), "output": str(out), "concurrency": 1}
+    if preset:
+        body.update(preset="triage", lang="en")
     try:
         assert client.post("/api/batch", json=body).status_code == 202
         deadline = time.monotonic() + 30
@@ -392,6 +397,16 @@ def test_installed_engine_resumes_after_cancel(client, child, tmp_path):
     finally:
         child.gate.set()
     assert client.post("/api/batch", json=body).status_code == 409
+    if preset:
+        assert json.loads(Path(str(part) + ".json").read_text())["options"] == {
+            "preset": "triage",
+            "lang": "en",
+            "early_exit": None,
+        }
+        for changed in ({"preset": "moderation"}, {"lang": "pl"}):
+            assert client.post("/api/batch", json={**body, **changed, "choice": "resume"}).status_code == 202
+            assert wait_batch(client)["phase"] == "stopped_resumable"
+            assert part.exists()
     assert client.post("/api/batch", json={**body, "choice": "resume", "concurrency": 2}).status_code == 202
     assert wait_batch(client)["phase"] == "done"
     assert len(out.read_text().splitlines()) == 4

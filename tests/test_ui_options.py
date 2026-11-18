@@ -58,7 +58,7 @@ def test_limits_probe_validation_and_flags(monkeypatch):
     for key, value in values.items():
         with pytest.raises(ValueError):
             options.validate({key: 0})
-        assert options.args({key: value}) == ["--" + key.replace("_", "-"), str(value)]
+        assert options.args({key: value}, "eager") == ["--" + key.replace("_", "-"), str(value)]
     assert options.validate({"request_timeout": None, "stall_s": None})["stall_s"] is None
 
 
@@ -80,7 +80,7 @@ def test_installed_engine_limit_parser_defaults_and_round_trip():
         if metadata is None:
             continue
         assert options.DEFAULTS[key] == getattr(parsed, key)
-        assert getattr(parser().parse_args(options.args({key: value})), key) == value
+        assert getattr(parser().parse_args(options.args({key: value}, "eager")), key) == value
 
 
 PICO = Variant("pico", "Remek/basal-omni-pico", "basal-omni", "pico", "bf16", "bf16", None, 100, True, recurrent=True)
@@ -572,7 +572,13 @@ def test_pico_modes_follow_basal_serve_refusals(monkeypatch):
                 options.check_combination(pico, fla, options.validate(chosen), "fast")
         else:
             options.check_combination(pico, fla, options.validate(chosen), "fast")
-    options.check_combination(pico, fla, options.validate({"prefix_cache": True}), "eager")
+    from basal import server
+
+    if hasattr(server, "serve_options"):
+        with pytest.raises(ValueError, match="--prefix-cache needs"):
+            options.check_combination(pico, fla, options.validate({"prefix_cache": True}), "eager")
+    else:
+        options.check_combination(pico, fla, options.validate({"prefix_cache": True}), "eager")
 
 
 @pytest.mark.parametrize("mlx_recurrent", [True, False])
@@ -777,13 +783,23 @@ def test_gdn_preflight_and_future_native_auto(monkeypatch):
 
     if "--long-lane-gdn" not in engine.serve_flags():
         pytest.skip("installed Engine does not declare --long-lane-gdn")
-    app = create_app(catalog_fn=lambda **_: ([BF16], "test"), hardware_fn=lambda: CUDA)
-    with TestClient(app, base_url="http://127.0.0.1") as client:
-        chosen = {"mode": "fast", "long_lane_gdn": True}
-        for method, path in ((client.put, "/api/models/options"), (client.post, "/api/load")):
-            result = method(path, json={"id": BF16.id, "options": chosen})
-            assert result.status_code == 400 and "--long-lane-gdn on needs --long-lane on" in result.json()["detail"]
-        assert client.get("/api/status").json()["models"] == []
+    chosen = {"mode": "fast", "long_lane_gdn": True}
+    if hasattr(server, "serve_options"):
+        for lane in ("auto", "on"):
+            options.check_combination(BF16, CUDA, options.validate({**chosen, "long_lane": lane}, "fast"), "fast")
+        with pytest.raises(ValueError, match="long-lane"):
+            options.check_combination(BF16, CUDA, options.validate({**chosen, "long_lane": "off"}, "fast"), "fast")
+    with monkeypatch.context() as old:
+        old.delattr(server, "serve_options", raising=False)
+        old.setitem(options.DEFAULTS, "long_lane", "off")
+        app = create_app(catalog_fn=lambda **_: ([BF16], "test"), hardware_fn=lambda: CUDA)
+        with TestClient(app, base_url="http://127.0.0.1") as client:
+            for method, path in ((client.put, "/api/models/options"), (client.post, "/api/load")):
+                result = method(path, json={"id": BF16.id, "options": chosen})
+                assert (
+                    result.status_code == 400 and "--long-lane-gdn on needs --long-lane on" in result.json()["detail"]
+                )
+            assert client.get("/api/status").json()["models"] == []
 
     real_parser = server.parser
 
@@ -1015,10 +1031,10 @@ def test_lane_and_soam_round_trip_parser(monkeypatch, choices, default):
     parser.add_argument("--soam", choices=("on", "off"), default=None)
     monkeypatch.setitem(options.DEFAULTS, "long_lane", default)
     monkeypatch.setitem(options.CHOICES, "long_lane", choices)
-    assert options.args({}) == []
+    assert options.args({}, "eager") == []
     for key, values in (("long_lane", choices), ("soam", ("auto", "on", "off"))):
         for value in values:
-            flags = options.args({key: value})
+            flags = options.args({key: value}, "eager")
             parsed = parser.parse_args(flags)
             expected = None if key == "soam" and value == "auto" else value
             assert getattr(parsed, key) == expected
@@ -1032,7 +1048,7 @@ def test_installed_parser_choices_and_defaults_round_trip():
     assert engine.serve_option("--long-lane") == (options.CHOICES["long_lane"], options.DEFAULTS["long_lane"])
     for key in ("long_lane", "soam"):
         for value in options.CHOICES[key]:
-            parsed = actual.parse_args(options.args({key: value}))
+            parsed = actual.parse_args(options.args({key: value}, "eager"))
             assert getattr(parsed, key) == (
                 engine.serve_option("--soam")[1] if key == "soam" and value == "auto" else value
             )

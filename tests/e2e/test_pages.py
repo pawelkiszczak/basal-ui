@@ -1991,6 +1991,7 @@ def test_rank_media_engine_error_reaches_only_rank_cards(page, text_model):
         sync_api.expect(cards.nth(index).locator(".q-error")).to_have_text("rank questions do not take media")
     sync_api.expect(cards.nth(2).locator(".q-error")).to_be_hidden()
 
+
 def test_batch_refused_resume_offers_confirmed_restart_with_original_output(page, ui, text_model, tmp_path):
     if not ui.get("/api/batch/capabilities")["restart"]:
         pytest.skip("installed Engine does not support Batch resume")

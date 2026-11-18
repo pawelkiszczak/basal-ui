@@ -16,8 +16,6 @@ from basal.loadtest import body
 
 from . import engine
 from . import options as load_options
-
-
 from .engine import bench_flags
 from .jobs import Cancelled, run_tool
 

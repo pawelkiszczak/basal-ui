@@ -1,7 +1,5 @@
 """The Engine basal-ui runs on (rkinas/basal): version gate, feature probes, experimental-engine identity."""
 
-
-
 import ast
 import functools
 import importlib.metadata
@@ -92,8 +90,6 @@ def _parameter(module, attribute, name):
 
 
 FEATURES = {
-    "presets": lambda: _spec("basal.presets") is not None,
-    "order_check": lambda: _spec("basal.ordercheck") is not None,
     "answer_sets": lambda: (
         _parameter("basal.server", "limits", "q") and _parameter("basal.server", "plain_limits", "cal")
     ),
@@ -104,7 +100,6 @@ FEATURES = {
     "viz_gemma4": lambda: hasattr(importlib.import_module("basal.viz"), "is_gemma4"),
     # MCP tools with a `model` argument and list_models (rkinas/basal#66, 2.5.0: basal.mcp_server.http(models=))
     "mcp_models": lambda: _parameter("basal.mcp_server", "http", "models"),
-    "presets": lambda: _spec("basal.presets") is not None,
     # --mode mlx serves Qwen3.5 (basal-omni-pico) from bf16 weights (2.5.0: MLXBackend(compute=), --mlx-compute)
     "mlx_recurrent": lambda: _parameter("basal.engine", "MLXBackend.__init__", "compute"),
     # --mode int8: block-scaled int8 in the CUDA graph engine (2.5.0: basal/server.py MODES, basal/int8block.py)
@@ -159,6 +154,7 @@ def serve_option(flag):
     return next(((tuple(a.choices or ()), a.default) for a in parser._actions if flag in a.option_strings), None)
 
 
+@functools.cache
 def bench_flags():
     """Long options declared by the installed basal-bench parser."""
     try:

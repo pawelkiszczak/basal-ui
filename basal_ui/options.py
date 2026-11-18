@@ -16,7 +16,6 @@ from basal.server import MODES, lean_arg, lean_tree, refuse_layout_caches, valid
 from .catalog import _cuda_graph, _quantized_hardware_reason, graph_memory_bytes, is_graph_backend
 from .engine import feature, serve_flags, serve_modes, serve_option
 
-
 # basal-omni-pico and other Qwen3.5 models (Variant.recurrent): basal-serve's own rules (engine.recurrent_refused,
 # gdn_graph.refused; 2.5.0 lifted the 2.4 refusals of the caches, compact rows and --lean), MLX from 2.5.0 ("mlx_recurrent")
 
@@ -227,16 +226,19 @@ MODE_ORDER = (
 def _number(key, value):
     lo, hi, integer, open_lo = NUMBERS[key]
     valid = not isinstance(value, bool) and isinstance(value, (int, float))
-    if valid:
+    if valid and (not integer or isinstance(value, float) or key in ("max_requests", "max_branches")):
         try:
             valid = math.isfinite(value)
         except OverflowError:
             valid = False
-    if not valid or (integer and int(value) != value) or (
-        key in ("order_average", "reread_max_tokens", "fp8_bf16_layers", "rank_max_candidates")
-        and not isinstance(value, int)
+    if (
+        not valid
+        or (integer and int(value) != value)
+        or (
+            key in ("order_average", "reread_max_tokens", "fp8_bf16_layers", "rank_max_candidates")
+            and not isinstance(value, int)
+        )
     ):
-
         raise ValueError(f"load option {key} must be {'an integer' if integer else 'a number'}")
     if (value <= lo if open_lo else value < lo) or (hi is not None and value > hi):
         raise ValueError(
