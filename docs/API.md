@@ -494,3 +494,17 @@ The `/api/status` response includes `features.rank`, a capability probe for expe
 (default empty), and optional numeric `max_error` strictly between 0 and 1. It returns the Engine's questions unchanged;
 Auto delegates language guessing to the Engine. An unknown name returns 404, invalid inputs 400, and both routes return
 503 when the Engine lacks question sets.
+## Custom calibration
+
+`POST /api/calibrate` starts a calibration job for `id` and a local labelled `input`; `targets` is a list of
+`max_error` values. Its optional `advanced` object accepts `conformal` (a list of numeric coverage levels strictly
+between 0 and 1) and `keep_shipped` (a list drawn from `choice`, `noul`, and `score`). These options are rejected
+when the installed `basal-calibrate` parser does not declare them. Kept types require compatible temperatures and
+per-type thresholds in the Shipped calibration or the explicitly compared file; `compare: "none"` cannot keep any.
+A loaded model's Active load settings and snapshot are used; otherwise its Saved load settings are used.
+
+`GET /api/calibrations?id=...` reports option availability in `options`. `GET /api/calibrations/keep-options?id=...&compare=...`
+returns a `types` object mapping eligible question types to their compared file, using `shipped`, `none`, or a file
+path for `compare`. The start request rechecks eligibility. `GET /api/calibrations/report?id=...&file=...` returns
+its original `report` text and, when present, `details` with fitted identity, conformal results and per-type threshold
+metadata. Old reports without those fields retain the original response shape.
