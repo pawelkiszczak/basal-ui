@@ -1990,3 +1990,38 @@ def test_rank_media_engine_error_reaches_only_rank_cards(page, text_model):
     for index in (0, 1):
         sync_api.expect(cards.nth(index).locator(".q-error")).to_have_text("rank questions do not take media")
     sync_api.expect(cards.nth(2).locator(".q-error")).to_be_hidden()
+
+def test_batch_refused_resume_offers_confirmed_restart_with_original_output(page, ui, text_model, tmp_path):
+    if not ui.get("/api/batch/capabilities")["restart"]:
+        pytest.skip("installed Engine does not support Batch resume")
+    source = tmp_path / "requests.jsonl"
+    source.write_text(
+        '{"state":"A customer asks for help.","question":"Choose a reply", "options":["Help", "Ignore"]}\n'
+    )
+    out = tmp_path / "original.jsonl"
+    part = tmp_path / "original.jsonl.part"
+    part.write_text('{"id":0,"prediction":0}\n')
+    (tmp_path / "original.jsonl.part.json").write_text("{}")
+    view(page, "batch")
+    page.select_option("#batchModel", text_model["id"])
+    page.fill("#batchInput", str(source))
+    page.fill("#batchOutput", str(out))
+    page.click("#runBatch")
+    sync_api.expect(page.locator("#batchChoiceDialog")).to_be_visible()
+    page.locator('#batchChoiceDialog button[value="resume"]').click()
+    sync_api.expect(page.locator("#restartStoppedBatch")).to_be_visible(timeout=WAIT)
+    assert part.read_text() == '{"id":0,"prediction":0}\n'
+    other = tmp_path / "other.jsonl"
+    page.fill("#batchOutput", str(other))
+    page.locator("#restartStoppedBatch").focus()
+    page.evaluate("async () => { await refreshStatus(); await refreshStatus(); }")
+    sync_api.expect(page.locator("#restartStoppedBatch")).to_be_focused()
+    page.click("#restartStoppedBatch")
+    sync_api.expect(page.locator("#confirmDialog")).to_be_visible()
+    sync_api.expect(page.locator("#confirmDescription")).to_contain_text(str(out))
+    page.click("#confirmCancel")
+    assert part.read_text() == '{"id":0,"prediction":0}\n'
+    page.click("#restartStoppedBatch")
+    page.click("#confirmAccept")
+    sync_api.expect(page.locator("#batchSummary")).to_contain_text("1 item", timeout=WAIT)
+    assert out.exists() and not other.exists()

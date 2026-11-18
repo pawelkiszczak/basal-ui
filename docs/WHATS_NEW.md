@@ -11,6 +11,8 @@
 - Insert Engine question sets into the Playground as editable cards, with language and optional abstention target.
 - Calibration offers parser-supported conformal levels and compatible kept thresholds, and shows new Engine report
   metadata while retaining older reports. [Usage](USAGE.md#custom-calibration)
+- On Engines with Batch resume support, choose Resume or Restart for unfinished output, set the unanswered-line
+  stop threshold, and see retained progress and the Engine's reason when a run stops. [USAGE](USAGE.md#batch)
 
 - basal-ui runs on engine releases `>=2.4.1,<2.6` and pins **2.5.1**; CI tests 2.4.1, 2.5.0 and 2.5.1. What 2.5
   adds is offered behind feature probes (`basal_ui/engine.py`), so 2.4.1 keeps working as before.
