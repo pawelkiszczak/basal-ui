@@ -294,7 +294,8 @@ def create_app(
             **fleet.status(),
             "serving": gateway.status(),
             "inspect": inspector.state(),
-            "features": {name: engine.feature(name) for name in ("answer_sets", "conditional_questions")},
+            "features": {name: engine.feature(name) for name in ("answer_sets", "conditional_questions", "rank")},
+
         }
 
     def serve_response():

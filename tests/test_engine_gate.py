@@ -197,7 +197,7 @@ def test_installed_release_capability(name):
     assert engine.feature(name) is expected[version]
 
 
-NEW_IN_2_5 = ("adapter", "viz_gemma4", "mcp_models", "mlx_recurrent", "int8", "viz_mlx", "presets", "order_check", "answer_sets", "conditional_questions")
+NEW_IN_2_5 = ("adapter", "viz_gemma4", "mcp_models", "mlx_recurrent", "int8", "viz_mlx", "presets", "order_check", "answer_sets", "conditional_questions", "rank")
 
 
 def test_feature_probes_match_the_installed_engine():

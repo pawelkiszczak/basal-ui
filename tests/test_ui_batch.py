@@ -274,3 +274,28 @@ def test_preset_materialization_cancellation_cleans_temp(tmp_path, monkeypatch):
     assert created and not created[0].exists()
     assert source.read_text() == '{"state":"one"}\n{"state":"two"}\n'
     assert not (tmp_path / "out").exists()
+
+
+def test_rank_passes_through_and_records_history_and_stats(client, child):
+    question = {
+        "type": "rank",
+        "instructions": "Does {candidate} match?",
+        "candidates": [{"key": "a", "text": "first", "group": "g"}, {"key": "b", "text": "second"}],
+        "prior": {"a": 1.5},
+        "top": 2,
+    }
+    answer = {"type": "rank", "ranking": [{"key": "a", "score": 1.2}], "top": "a", "candidates": 2, "requests": 2}
+    child.reply = {"answers": {"q": answer}}
+    body = {"state": "test", "questions": {"q": question}}
+    response = client.post("/api/decide", json={"model": "mini", **body})
+    assert response.json()["answers"]["q"] == answer
+    assert child.seen[-1] == ("/v1/systemone", body)
+    record = client.get("/api/history").json()["items"][0]
+    assert record["answers"]["q"] == {"type": "rank", "best": "a", "confidence": None}
+    stored = client.get(f"/api/history/{record['id']}").json()
+    assert stored["replay_request"]["questions"]["q"] == question
+    assert stored["response"]["answers"]["q"] == answer
+    assert client.get("/api/stats").json()["models"]["mini"]["by_type"]["rank"] == {
+        "questions": 1,
+        "avg_best_prob": None,
+    }
