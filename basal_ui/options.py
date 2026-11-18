@@ -14,7 +14,7 @@ from basal.prompt import LAYOUTS
 from basal.server import MODES, lean_arg, lean_tree, refuse_layout_caches, validate_quant
 
 from .catalog import _cuda_graph, _quantized_hardware_reason, graph_memory_bytes, is_graph_backend
-from .engine import feature, serve_flags, serve_modes
+from .engine import feature, serve_flags, serve_modes, serve_option
 
 # basal-omni-pico and other Qwen3.5 models (Variant.recurrent): basal-serve's own rules (engine.recurrent_refused,
 # gdn_graph.refused; 2.5.0 lifted the 2.4 refusals of the caches, compact rows and --lean), MLX from 2.5.0 ("mlx_recurrent")
@@ -29,14 +29,14 @@ DEFAULTS = {
     "orders": None,
     "auto_tau": 0.6,
     "auto_band": [0.2, 0.8],
-    "soam": True,
+    "soam": "auto",
     "max_batch": 64,
     "wait_ms": 0.0,
     "batch_window_ms": 3.0,
     "state_cache_gb": 0.0,
     "prefix_cache": False,
     "scheduler": "auto",
-    "long_lane": False,
+    "long_lane": (serve_option("--long-lane") or ((), "off"))[1],
     "long_tokens": 2048,
     "long_share": 0.5,
     "long_slice_ms": 10.0,
@@ -104,6 +104,8 @@ DEFAULTS = {
     "rank_max_candidates": 10_000,  # basal.rank.MAX_CANDIDATES (2.5)
 }
 CHOICES = {
+    "soam": ("auto", *(serve_option("--soam") or ((), None))[0]),
+    "long_lane": (serve_option("--long-lane") or (("off",), "off"))[0],
     "quant": (None, "fp8", "nvfp4", "q8"),  # --quant int8 is in basal-serve 2.5.0's choices, validate_quant refuses it
     "attn": ("auto", "fa2", "fa3", "fa4", "cudnn"),
     "gemma_attn": ("auto", "math", "flex", "fa3", "fa3+math"),
@@ -136,9 +138,7 @@ CHOICES = {
 }
 BOOLS = (
     "deterministic",
-    "soam",
     "prefix_cache",
-    "long_lane",
     "think",
     "ple_offload",
     "strict_calibration",
@@ -243,6 +243,10 @@ def validate(options: dict | None, default_mode: str | None = None) -> dict:
     out = dict(DEFAULTS)
     unavailable = unavailable_options()
     for key, value in options.items():
+        if key == "long_lane" and isinstance(value, bool):
+            value = "on" if value else DEFAULTS[key]
+        elif key == "soam" and isinstance(value, bool):
+            value = "auto" if value else "off"
         if key not in DEFAULTS:
             raise ValueError(f"unknown load option: {key}")
         if key == "mode":
@@ -346,15 +350,7 @@ def args(options: dict, mode: str) -> list[str]:
             continue
         if key in ("deterministic", "strict_calibration", "mlx_packed"):
             flags.append(flag)
-        elif key in (
-            "soam",
-            "prefix_cache",
-            "long_lane",
-            "ple_offload",
-            "vllm_overlap",
-            "state_cache_lock",
-            "long_lane_gdn",
-        ):
+        elif key in ("prefix_cache", "ple_offload", "vllm_overlap", "state_cache_lock", "long_lane_gdn"):
             flags += [flag, "on" if value else "off"]
         elif key == "think":
             flags += [flag, "auto"]
@@ -697,6 +693,7 @@ def check_combination(v, hw, options, default_mode, media=False):
         # eager's); on 2.4.1 validate() refuses the option itself, so the gate here keeps its meaning
         if not reason and native.long_lane == "on" and getattr(native, "long_lane_gdn", "off") != "on":
             reason = OPTION_TEMPLATES["reason_long_lane"]
+
         if reason:
             raise ValueError(reason)
     if v.recurrent and kind == "mlx":  # basal/engine.py MLXBackend (2.5.0): Qwen3.5 in bf16, without the caches
