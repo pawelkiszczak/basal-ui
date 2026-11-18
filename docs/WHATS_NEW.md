@@ -8,6 +8,7 @@
   answer sets, abstention, coverage notes and skipped questions. History preserves truncation details and Replay
   retains native question fields. [USAGE.md](USAGE.md#browser-app-pick-a-model-for-your-hardware-and-try-it)
 - The Playground supports experimental rank questions on Engines that provide them, with candidate screening and a best-first ranking.
+- Insert Engine question sets into the Playground as editable cards, with language and optional abstention target.
 
 - basal-ui runs on engine releases `>=2.4.1,<2.6` and pins **2.5.1**; CI tests 2.4.1, 2.5.0 and 2.5.1. What 2.5
   adds is offered behind feature probes (`basal_ui/engine.py`), so 2.4.1 keeps working as before.

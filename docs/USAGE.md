@@ -579,3 +579,11 @@ recorded in the [verified development gate](E2E.md#verified-dev-gate-2026-10-29)
 ## Server limits
 
 Load options include request concurrency, request timeout, body size, branch count, prompt size and stall detection limits when the installed Engine declares them. Empty request timeout and stall detection fields leave them unset. The Dashboard shows a stalled Engine call's age and main and long lane counts when the Engine reports them. A stalled call may still be running; unloading the model is a separate operation.
+### Playground question sets
+
+When the installed Engine provides question sets, open **Insert question set**, select a set and language, optionally
+enter a max error between 0 and 1, and insert its editable questions. Auto uses the Engine's language guess from the
+current state. Existing questions are kept and duplicate names receive a suffix. In Edit JSON mode insertion preserves
+the other request fields. The control explains when the Engine does not provide sets.
+
+![Playground question-set insertion](images/question-sets.png)

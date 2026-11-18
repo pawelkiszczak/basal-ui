@@ -487,3 +487,10 @@ SDK `typesafe-sdk` 0.7.5, OpenAI SDK 3.35.1 and LiteLLM 1.106.1 (SDK and proxy) 
 `GET /api/models/options?id=...` includes Native `kind` and `compiled` on mode rows, and returns `unavailable`, a map of option keys to reasons when the installed Engine lacks support. Saved values remain visible; submitting an unavailable non-default value is refused. `PUT /api/models/options` saves validated non-default values. Existing load presets and their import/export carry these option values.
 Load options use the installed Engine parser's `long_lane` choices and default. `soam` accepts `auto`, `on`, or `off`; `auto` sends no flag. Legacy boolean values in saved settings and imported load presets migrate to the corresponding values. A model status may include `calibration_origin_warning` and `calibration_origin_warning_code` when the Engine reports a calibration fitted on other model files.
 The `/api/status` response includes `features.rank`, a capability probe for experimental rank questions. `POST /api/decide` forwards rank questions to the Engine; its validation errors and results are returned unchanged.
+### Playground question sets
+
+`GET /api/question-sets` lists Engine set names, available languages and question counts.
+`POST /api/question-sets/{name}` accepts JSON with `lang` (`auto`, `pl` or `en`, default `auto`), string `state`
+(default empty), and optional numeric `max_error` strictly between 0 and 1. It returns the Engine's questions unchanged;
+Auto delegates language guessing to the Engine. An unknown name returns 404, invalid inputs 400, and both routes return
+503 when the Engine lacks question sets.

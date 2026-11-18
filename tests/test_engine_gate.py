@@ -200,6 +200,7 @@ def test_installed_release_capability(name):
 NEW_IN_2_5 = ("adapter", "viz_gemma4", "mcp_models", "mlx_recurrent", "int8", "viz_mlx", "presets", "order_check", "answer_sets", "conditional_questions", "rank")
 
 
+
 def test_feature_probes_match_the_installed_engine():
     """Declared 2.5 capabilities are on with 2.5.0 and off with 2.4.x; unrelated probes can be added."""
     found = {name: engine.feature(name) for name in NEW_IN_2_5}
