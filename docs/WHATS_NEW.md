@@ -35,6 +35,10 @@
   not declare (all of them on 2.4.1) are disabled with "needs basal engine 2.5.0 or newer" and a saved non-default
   value is refused with that reason; defaults never emit a flag. [USAGE.md](USAGE.md#load-options)
 
+- Model manager → Benchmarks can run Engine's Identity gate (fp32 or bf16) on the fast path and, with Engine 2.5,
+  the option-order check. Results and per-path probability deltas are saved with the other benchmark results. Batch
+  also offers Engine question presets with `auto`, Polish or English wording, including state-only input previews.
+  [USAGE.md](USAGE.md#batch), [API.md](API.md#batch-presets)
 - Add contributor names and GitHub nicknames to the main README, with full attribution linked in CONTRIBUTORS.
 - Confirm the published 0.1.0 installation instructions and record the final stable stage, main CI and publication
   evidence. These documentation-only updates do not replace the v0.1.0 tag or its PyPI artifacts.

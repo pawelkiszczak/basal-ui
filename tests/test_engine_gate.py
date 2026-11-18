@@ -174,3 +174,30 @@ def test_installed_release_capability(name):
     if name == "mcp_models":
         pytest.importorskip("mcp.server.mcpserver", reason="MCP dependency is not installed")
     assert engine.feature(name) is expected[version]
+
+
+NEW_IN_2_5 = ("adapter", "viz_gemma4", "mcp_models", "mlx_recurrent", "int8", "viz_mlx", "presets", "order_check")
+
+
+def test_feature_probes_match_the_installed_engine():
+    """Declared 2.5 capabilities are on with 2.5.0 and off with 2.4.x; unrelated probes can be added."""
+    found = {name: engine.feature(name) for name in NEW_IN_2_5}
+    assert all(isinstance(value, bool) for value in found.values()), found
+    version = Version(engine.installed()[0])
+    expected = version >= Version("2.5.0")
+    if version.release[:2] not in ((2, 4), (2, 5)):
+        pytest.skip(f"engine {version} is not a tested release line")
+    assert found == dict.fromkeys(NEW_IN_2_5, expected)
+
+
+def test_a_probe_of_an_engine_module_that_cannot_be_imported_is_off(monkeypatch):
+    real = engine.importlib.import_module
+
+    def import_module(name):
+        if name == "basal.mcp_server":
+            raise ImportError("no mcp")
+        return real(name)
+
+    monkeypatch.setattr(engine.importlib, "import_module", import_module)
+    assert engine.feature("mcp_models") is False
+    assert engine._parameter("basal.engine", "NoSuchBackend.__init__", "compute") is False
