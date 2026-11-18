@@ -38,10 +38,20 @@ def test_basal_viz_explains_a_decision_of_a_bf16_model_and_stops(ui, bf16_model)
     assert ui.status()["memory"]["committed_bytes"] == committed
 
 
-def test_ports_basal_viz_cannot_read_are_refused(ui):
+def test_ports_basal_viz_cannot_read_are_refused(ui, tmp_path, monkeypatch):
     other = next((m for m in catalog(ui) if m["inspect_reason"]), None)
-    assert other is not None
-    assert ui.detail("POST", "/api/inspect", {"id": other["id"]}, 400) == other["inspect_reason"]
+    if other is not None:
+        assert ui.detail("POST", "/api/inspect", {"id": other["id"]}, 400) == other["inspect_reason"]
+    else:
+        # Offline catalogs can contain only inspectable models; exercise the same route with a synthetic variant.
+        from basal_ui.inspect import NOT_INSPECTABLE
+        from tests.test_ui_inspect import APPLE, PICO, make_client
+
+        with make_client(tmp_path, monkeypatch, APPLE) as client:
+            item = next(m for m in client.get("/api/models").json()["models"] if m["id"] == PICO.id)
+            assert item["inspect_reason"] == NOT_INSPECTABLE
+            refused = client.post("/api/inspect", json={"id": PICO.id})
+            assert refused.status_code == 400 and refused.json()["detail"] == NOT_INSPECTABLE
 
 
 def test_basal_viz_reads_an_mlx_port_on_apple_silicon(ui, hardware, mlx_model):
