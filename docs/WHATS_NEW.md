@@ -4,6 +4,12 @@
   Long-request lane choices follow the installed parser, SOAM offers auto/on/off, and older Saved load settings and
   presets are migrated. Recurrent model predictions follow the Engine's accelerated GPU architectures and a foreign
   calibration warning appears on the model row.
+- **Playground answer sets and conditional questions:** edit coverage and gates when supported by the Engine; see
+  answer sets, abstention, coverage notes and skipped questions. History preserves truncation details and Replay
+  retains native question fields. [USAGE.md](USAGE.md#browser-app-pick-a-model-for-your-hardware-and-try-it)
+
+- basal-ui runs on engine releases `>=2.4.1,<2.6` and pins **2.5.1**; CI tests 2.4.1, 2.5.0 and 2.5.1. What 2.5
+  adds is offered behind feature probes (`basal_ui/engine.py`), so 2.4.1 keeps working as before.
   [README](../README.md#supported-engine-range)
 - With engine 2.5.0 the API server's MCP `decide` / `decide_many` tools take a `model` argument and `list_models`
   names the loaded models; the Playground's MCP example then targets the selected model instead of refusing it.
