@@ -1157,7 +1157,21 @@ def create_app(
         local_dir = downloaded(variant)
         current = hw()
         assessment = catalog.assess(variant, current)
-        options = load_options.validate(settings_mod.load_options(variant.id), assessment.mode)
+        selected = settings_mod.load_options(variant.id)
+        with fleet.lock:
+            runner = fleet.runners.get(variant.id)
+            active = (
+                {key: runner.options.get(key) for key in ("adapter", "mlx_forward")}
+                if (runner is not None and runner.status()["state"] == "ready")
+                else None
+            )
+        if active is not None:
+            selected = {key: value for key, value in selected.items() if key not in active}
+        options = load_options.validate(selected, assessment.mode)
+        if active is not None:
+            options.update(active)
+        else:
+            options["mlx_forward"] = selected.get("mlx_forward")
         return (
             local_dir,
             assessment,
