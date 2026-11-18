@@ -865,6 +865,8 @@ def create_app(
             "mlx_packed_reason_code": packed_code,
             "mlx_packed_reason_params": packed_params,
             "unavailable": unavailable,
+            "limits_available": {key: bool(load_options.serve_option("--" + key.replace("_", "-"))) for key in load_options.LIMIT_DEFAULTS},
+
             "think": {
                 "model": family_ok,
                 "vllm": "vllm" in current.engines,
