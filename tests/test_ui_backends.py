@@ -75,6 +75,27 @@ def test_inventory_missing_packages_still_shows_compatible_models(manager, monke
     assert "basal[sglang]" not in backends.setup("sglang", manager.current_hardware())["command"]
 
 
+@pytest.mark.parametrize(
+    ("probe_result", "status"),
+    [
+        ({"versions": {"llama-cpp-python": None}, "missing": ["llama_cpp"], "error": None}, "not_installed"),
+        ({"versions": {"llama-cpp-python": "0.3.36"}, "missing": [], "error": None}, "installed"),
+    ],
+)
+def test_gguf_inventory_separates_package_status_from_execution_placement(manager, monkeypatch, probe_result, status):
+    monkeypatch.setattr(
+        backends,
+        "probe",
+        lambda backend, *_: probe_result if backend == "gguf" else {"versions": {}, "missing": [], "error": None},
+    )
+    gguf = next(b for b in manager.inventory()["backends"] if b["id"] == "gguf")
+    assert gguf["name"] == "llama.cpp"
+    assert gguf["status"] == status
+    assert gguf["execution_placement"] == "In process"
+    assert gguf["modes"] == ("gguf",)
+    assert "llama-cpp-python" in gguf["versions"]
+
+
 def test_inventory_codes_machine_reasons_and_setup_notes(manager):
     data = manager.inventory()
     mlx = next(b for b in data["backends"] if b["id"] == "mlx")

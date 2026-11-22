@@ -40,9 +40,14 @@ machine can run, downloads the one you choose and starts a private `basal-serve`
 
   <img src="https://raw.githubusercontent.com/pawelkiszczak/basal-ui/main/docs/images/model-manager.png" width="900" alt="Studio Model manager: Library with live inference, memory and loaded models">
 
-- **Backends → Engine add-ons**: explicitly install the current Engine's `media` or `gguf` dependencies with `uv`,
-  logs and cancellation. Existing package versions and the Engine are preserved; stop models/jobs first and restart afterward.
+- **Backends**: inspect Backend package status, machine compatibility and Execution modes, with llama.cpp's in-process
+  placement shown separately. The **Engine add-ons** panel installs the current Engine's `media` or `gguf` dependencies
+  with `uv`, logs and cancellation. Existing package versions and the Engine are preserved; stop models/jobs first and
+  restart afterward.
   [Installation safety and prerequisites](docs/BACKENDS.md#installing-engine-add-ons).
+
+  <img src="https://raw.githubusercontent.com/pawelkiszczak/basal-ui/main/docs/images/backends.png" width="900" alt="Backends: llama.cpp shown as not installed with its in-process execution placement and GGUF Execution mode">
+
 - **Batch** inference over JSONL, with read-only path checks, first-request previews, and [folder schedules](docs/USAGE.md#batch);
 - **Inspect**, which embeds `basal-viz` to show how a decision is made, layer by layer;
 - an **API server** with named API keys, CORS, request ids, typed errors, OpenAI Decisions translation and MCP — one

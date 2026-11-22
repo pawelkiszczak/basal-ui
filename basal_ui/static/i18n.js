@@ -711,6 +711,8 @@ const PL = {
   "Engine add-on requirements are not safe to install: {message}": "Instalacja wymagań dodatku Engine jest niebezpieczna: {message}",
   "Engine add-ons": "Dodatki Engine",
   "Engine modes (availability depends on model and machine)": "Tryby silnika (dostępność zależy od modelu i komputera)",
+  "Execution placement": "Położenie wykonania",
+  "In process": "W procesie",
   "Engine {version} · source {source}": "Engine {version} · źródło {source}",
   "English (en)": "Angielski (en)",
   "Enter a question name.": "Wprowadź nazwę pytania.",

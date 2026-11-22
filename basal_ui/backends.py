@@ -60,7 +60,7 @@ BACKENDS = {
         "https://pytorch.org/get-started/locally/",
     ),
     "mlx": ("MLX", ("mlx", "mlx_lm"), ("mlx", "mlx-q8"), "https://ml-explore.github.io/mlx/build/html/install.html"),
-    "gguf": ("llama.cpp (in process)", ("llama_cpp",), ("gguf",), "https://llama-cpp-python.readthedocs.io/en/latest/"),
+    "gguf": ("llama.cpp", ("llama_cpp",), ("gguf",), "https://llama-cpp-python.readthedocs.io/en/latest/"),
     "vllm": ("vLLM", ("vllm",), ("vllm",), "https://docs.vllm.ai/en/stable/getting_started/installation/gpu/"),
     "sglang": ("SGLang", ("sglang",), ("sglang",), "https://docs.sglang.io/docs/get-started/install"),
     "strix": (
@@ -71,6 +71,7 @@ BACKENDS = {
     ),
     "tpu": ("TPU / JAX", ("jax", "libtpu"), ("tpu",), "https://docs.jax.dev/en/latest/installation.html#tpu"),
 }
+EXECUTION_PLACEMENTS = {"gguf": "In process"}
 PROBE_TIMEOUT = 20
 START_TIMEOUT = 1800
 DECIDE_TIMEOUT = 120
@@ -304,6 +305,7 @@ class Manager:
                     {
                         "id": key,
                         "name": name,
+                        "execution_placement": EXECUTION_PLACEMENTS.get(key),
                         "status": status,
                         "status_code": f"backend_status_{status}",
                         "status_params": {},

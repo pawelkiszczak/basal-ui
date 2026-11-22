@@ -31,6 +31,7 @@ This release adds model orchestration, scheduled inference, and new ways to buil
 
 ## Engine, calibration, and operations
 
+- In Backends, show llama.cpp’s package status separately from its in-process execution placement and GGUF Execution mode.
 - Support Engine `>=2.4.1,<2.9` with a source pin of **2.8.0**. Capabilities are probed at runtime. Release CI covers
   Engine 2.4.1, 2.5.0, 2.5.1, 2.6.0, and 2.8.0 on Ubuntu and macOS.
 - Load options follow the installed Engine's CLI. They include long-lane and SOAM choices, server limits, second reads,
