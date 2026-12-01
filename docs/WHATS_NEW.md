@@ -2,6 +2,11 @@
 
 This release adds model orchestration, scheduled inference, and new ways to build, serve and revisit Decisions.
 
+## Release validation
+
+- Run lint, the supported OS/Python/Engine unit matrix and a clean-wheel startup check on promotion PRs and release heads.
+- Require exact-commit CPU, MLX and CUDA qualification receipts before publication. Full real-model/browser suites retain skipped-path reasons; missing feature coverage, a newer failed qualification or an open release-blocking issue prevents publication.
+
 ## Interface
 
 - Share popover surfaces across Tools, Appearance and Playground Request settings. Escape closes either header menu and restores focus, theme selection returns focus to Appearance, Space remains the native checkbox toggle, and Enter on a form checkbox does not submit the form. [Tools in light English](images/issue-144-controls.png) and [Appearance in dark Polish](images/issue-144-appearance-dark-pl.png).
