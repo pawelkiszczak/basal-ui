@@ -1,15 +1,23 @@
 """Safe Engine add-on inventory, provenance, and maintenance behavior."""
 
+import os
 import threading
 import time
 from types import SimpleNamespace
 
 import pytest
 
-from basal_ui import addons
+from basal_ui import addons, fleet, processes
+from basal_ui.fleet import ComparisonRunner
 from basal_ui.jobs import Jobs
 
 SOURCE = "git+https://github.com/example/basal.git@" + "a" * 40
+
+
+@pytest.fixture(autouse=True)
+def isolate_fake_process_groups(monkeypatch):
+    monkeypatch.setattr(processes, "group_alive", lambda _pid: False)
+    monkeypatch.setattr(processes, "terminate", lambda _process: None)
 
 
 class Downloads:
@@ -28,9 +36,13 @@ class Fleet:
         self.reserved = {}
         self.retiring = {}
         self.leases = {}
+        self.finetune_deleting = False
         self.engine_addon_installing = False
         self._engine_addon_job_target = None
         self.jobs = Jobs({}, lambda *args: None, start_lock=self.lock, start_guard=self._guard_job_start)
+
+    def maintenance_blockers(self, *, include_transient=False):
+        return fleet.Fleet.maintenance_blockers(self, include_transient=include_transient)
 
     def _guard_job_start(self, kind, target):
         if self.engine_addon_installing and (kind != "engine-addon" or target != self._engine_addon_job_target):
@@ -324,8 +336,14 @@ def test_cancel_terminates_installer_process_group_and_releases_maintenance(monk
         released.set()
         process.returncode = -15
 
-    monkeypatch.setattr(addons.subprocess, "Popen", lambda *args, **kwargs: proc)
-    monkeypatch.setattr(addons, "terminate", stop)
+    popen_kwargs = {}
+
+    def popen(*args, **kwargs):
+        popen_kwargs.update(kwargs)
+        return proc
+
+    monkeypatch.setattr(addons.subprocess, "Popen", popen)
+    monkeypatch.setattr(processes, "terminate", stop)
     subject = manager()
     subject.install({"extra": "media", "confirmed": True})
     assert started.wait(2)
@@ -338,6 +356,100 @@ def test_cancel_terminates_installer_process_group_and_releases_maintenance(monk
     assert subject.fleet.jobs.get(addons.ADDON_JOB).state()["phase"] == "cancelled"
     assert released.is_set()
     assert subject.fleet.engine_addon_installing is False
+    assert popen_kwargs["stdin"] is addons.subprocess.DEVNULL
+    assert not any(thread.name == "basal-ui-engine-addon-cancel" for thread in threading.enumerate())
+
+
+def test_comparison_runner_does_not_block_addon_install(monkeypatch):
+
+    subject = manager()
+    subject.fleet.runners["comparison:remote/model"] = ComparisonRunner(
+        {"id": "remote", "base_url": "http://127.0.0.1:1"}, {"id": "model"}, None
+    )
+    monkeypatch.setattr(addons, "_extra_installed", lambda extra: False)
+    monkeypatch.setattr(subject, "_run", lambda *args: {})
+    subject.fleet._engine_addon_job_target = subject._run
+    subject.install({"extra": "media", "confirmed": True})
+    job = subject.fleet.jobs.get(addons.ADDON_JOB)
+    job.thread.join(2)
+    assert not job.thread.is_alive()
+    assert job.state()["phase"] == "done"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="process groups are POSIX-only")
+def test_fake_installer_pid_never_reaches_real_group_signals(monkeypatch):
+    monkeypatch.setattr(addons, "_installed_constraints", lambda: "")
+    monkeypatch.setattr(addons, "_extra_installed", lambda extra: False)
+    monkeypatch.setattr(addons, "_verify_install", lambda *args: None)
+
+    class Process:
+        stdout = ()
+        returncode = 0
+        pid = 100
+
+        def wait(self):
+            return self.returncode
+
+        def poll(self):
+            return self.returncode
+
+    monkeypatch.setattr(addons.subprocess, "Popen", lambda *args, **kwargs: Process())
+    monkeypatch.setattr(processes.os, "killpg", lambda *_args: pytest.fail("fake process reached os.killpg"))
+    subject = manager()
+    subject.install({"extra": "media", "confirmed": True})
+    job = subject.fleet.jobs.get(addons.ADDON_JOB)
+    job.thread.join(2)
+    assert not job.thread.is_alive()
+    assert job.state()["phase"] == "done"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="process groups are POSIX-only")
+def test_addon_reaps_live_group_and_joins_cancel_watcher(monkeypatch):
+    monkeypatch.setattr(addons, "_installed_constraints", lambda: "")
+    monkeypatch.setattr(addons, "_extra_installed", lambda extra: False)
+    reaped, closed, popen_kwargs = threading.Event(), threading.Event(), {}
+
+    class Stdout:
+        def __iter__(self):
+            assert reaped.wait(2)
+            yield "descendant output"
+
+        def close(self):
+            closed.set()
+
+    class Process:
+        stdout = Stdout()
+        returncode = 0
+        pid = 1234
+
+        def wait(self):
+            return self.returncode
+
+        def poll(self):
+            return self.returncode
+
+    proc = Process()
+
+    def popen(*args, **kwargs):
+        popen_kwargs.update(kwargs)
+        return proc
+
+    def verify(*args):
+        assert reaped.is_set() and closed.is_set()
+
+    monkeypatch.setattr(processes.subprocess, "Popen", popen)
+    monkeypatch.setattr(processes, "group_alive", lambda _pid: not reaped.is_set())
+    monkeypatch.setattr(processes, "terminate", lambda _process: reaped.set())
+    monkeypatch.setattr(addons, "_verify_install", verify)
+    subject = manager()
+    subject.install({"extra": "media", "confirmed": True})
+    job = subject.fleet.jobs.get(addons.ADDON_JOB)
+    job.thread.join(2)
+    assert not job.thread.is_alive()
+    assert job.state()["phase"] == "done"
+    assert popen_kwargs["stdin"] is addons.subprocess.DEVNULL
+    assert reaped.is_set() and closed.is_set()
+    assert not any(thread.name == "basal-ui-engine-addon-cancel" for thread in threading.enumerate())
 
 
 def test_fleet_blocks_model_mutation_and_inference_during_environment_write(tmp_path, monkeypatch):
@@ -403,7 +515,7 @@ def test_cancellation_during_installer_preparation_or_verification_is_not_succes
         if boundary == "verification":
             checkpoint()
 
-    process = SimpleNamespace(stdout=[], returncode=0, wait=lambda: 0, poll=lambda: 0)
+    process = SimpleNamespace(stdout=[], returncode=0, pid=1234, wait=lambda: 0, poll=lambda: 0)
     monkeypatch.setattr(addons, "_extra_installed", lambda extra: False)
     monkeypatch.setattr(addons, "_installed_constraints", constraints)
     monkeypatch.setattr(addons, "_verify_install", verify)
@@ -422,3 +534,38 @@ def test_cancellation_during_installer_preparation_or_verification_is_not_succes
     assert subject.fleet.engine_addon_installing is False
     if boundary == "constraints":
         assert spawned == []  # Cancellation before installation must not start a package-mutating command.
+
+
+def test_addon_busy_guard_covers_attach_cascade_and_manual_schedule_run(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from basal_ui.app import create_app
+    from tests.test_ui_app import HW, make_fleet
+
+    monkeypatch.setenv("BASAL_UI_CONFIG", str(tmp_path / "settings.json"))
+    fleet = make_fleet(tmp_path)
+    gateway = SimpleNamespace(start=lambda: None, stop=lambda: True)
+    app = create_app(
+        catalog_fn=lambda **_: ([], "test"),
+        hardware_fn=lambda: HW,
+        fleet=fleet,
+        stats=fleet.stats,
+        history=fleet.history,
+        addons=SimpleNamespace(busy=lambda: True),
+        gateway=gateway,
+    )
+    try:
+        with TestClient(app, base_url="http://127.0.0.1") as client:
+            for path, body in (
+                ("/api/attach", {"base": "Qwen/Qwen3-4B"}),
+                ("/api/cascades/demo/start", {}),
+                ("/api/cascades/demo/stop", {}),
+                ("/api/schedules/demo/run", {}),
+            ):
+                response = client.post(path, json=body)
+                assert response.status_code == 409
+                assert response.json()["code"] == "addon_busy"
+            creation = client.post("/api/cascades", json={"name": "demo"})
+            assert creation.json().get("code") != "addon_busy"
+    finally:
+        fleet.shutdown()

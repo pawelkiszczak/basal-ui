@@ -15,7 +15,7 @@ A user-configured external service that answers Decisions and reports the models
 A model reported by an external Decision server, used for Playground comparison or Batch without a basal calibration certificate.
 
 **Attached model**:
-An Engine-served basal-attach model; distinct from a Comparison model on an external Decision server.
+A curated chat model linked into an Engine model directory for serving Decisions without retraining. It is distinct from a Comparison model on an external Decision server. Its initial calibration has no certified thresholds.
 
 **Replay**:
 Preparing a new request from a recorded decision request for review before submission. A record missing required attachments cannot be replayed completely.
@@ -46,8 +46,6 @@ Whether basal-ui supports a backend on the app host's platform and hardware. Sep
 **Model compatibility**:
 Whether a model's architecture and format can run with a backend and execution mode after required dependencies are installed. Separate from memory fit.
 
-**Attached model**:
-A curated chat model linked into an Engine model directory for serving Decisions, without retraining. Its initial calibration has no certified thresholds.
 
 **Inference test**:
 An explicit, isolated check of one downloaded model, revision and execution mode using a fixed short decision. Passing is not a general accuracy or performance certification.
@@ -79,3 +77,12 @@ A named router over ordered, ready native models, using escalation or a weighted
 
 **Blend**:
 A Cascade kind that combines eligible answers using weighted probabilities; its blended answers are uncalibrated.
+
+**Memory sample**:
+A dated server-side observation of measured host RAM, per-runtime process bytes, and the compatible system remainder. It contains no model names.
+
+**Coverage**:
+The time from which basal-ui has retained samples for a history; it does not imply that every interval has a measurement.
+
+**Offline gap**:
+A displayed interval with no recorded bucket. It is unknown, not zero, and can include times when basal-ui was not running.

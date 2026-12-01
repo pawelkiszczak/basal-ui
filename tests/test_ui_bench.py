@@ -7,7 +7,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from basal_ui import bench, catalog, settings
+from basal_ui import bench, catalog, processes, settings
 from basal_ui.app import create_app
 from basal_ui.catalog import Variant
 from basal_ui.fleet import Fleet, Runner
@@ -482,7 +482,6 @@ def test_determinism_result_preserves_engine_shape(tmp_path, monkeypatch, load_e
     result = {"requests": 5, "identical": 5, "max_abs_diff": 0, "decision_flips": 0, "concurrency": 2}
     if load_errors is not None:
         result["load_errors"] = load_errors
-    from basal_ui import jobs
 
     def popen(command, **kwargs):
         from pathlib import Path
@@ -490,8 +489,8 @@ def test_determinism_result_preserves_engine_shape(tmp_path, monkeypatch, load_e
         Path(command[command.index("--out") + 1]).write_text(json.dumps({"url": "private", "determinism": result}))
         return SimpleNamespace(stdout=[], wait=lambda: None, poll=lambda: 0, pid=0, returncode=0)
 
-    monkeypatch.setattr(jobs.subprocess, "Popen", popen)
-    monkeypatch.setattr("basal_ui.jobs._group_alive", lambda _pid: False)
+    monkeypatch.setattr(processes.subprocess, "Popen", popen)
+    monkeypatch.setattr(processes, "group_alive", lambda _pid: False)
     stats = Stats(tmp_path / "stats.json")
     fleet = SimpleNamespace(ready=lambda _: SimpleNamespace(base_url="http://local"), stats=stats)
     job = Job("benchmark", "mini", "test", LogBuffer())
@@ -559,3 +558,45 @@ def test_bench_flag_probe_reads_installed_parser_declarations(monkeypatch, sourc
         assert engine.bench_flags() == expected
     finally:
         engine.bench_flags.cache_clear()
+
+
+def test_cancelled_benchmark_drains_concurrent_requests_before_client_close(tmp_path):
+    class HoldingFleet:
+        def __init__(self):
+            self.calls = 0
+            self.started = asyncio.Event()
+            self.closed_on_cancel = []
+
+        async def adecide(self, model_id, request_body, source, client):
+            self.calls += 1
+            if self.calls > bench.WARMUP:
+                if self.calls == bench.WARMUP + 2:
+                    self.started.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    self.closed_on_cancel.append(client.is_closed)
+                    raise
+            return httpx.Response(200, json={}, request=httpx.Request("POST", "http://x"))
+
+    async def scenario():
+        fleet = HoldingFleet()
+        job = Job("benchmark", "m", "set", LogBuffer())
+        task = asyncio.create_task(
+            bench.run_benchmark(
+                fleet,
+                "m",
+                [str(write_set(tmp_path / "set.jsonl", [0]))],
+                "set",
+                job,
+                n_seq=0,
+                n_conc=2,
+            )
+        )
+        await fleet.started.wait()
+        job.request_cancel()
+        with pytest.raises(Cancelled):
+            await task
+        assert fleet.closed_on_cancel == [False, False]
+
+    asyncio.run(scenario())

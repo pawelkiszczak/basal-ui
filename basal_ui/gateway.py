@@ -80,11 +80,12 @@ def build_app(fleet, stats, keys=None, cors_origins=(), mcp=False, host="127.0.0
     """The gateway's ASGI app. keys: basal_ui.auth.ApiKeys or None (no key required)."""
     from starlette.applications import Starlette
     from starlette.concurrency import run_in_threadpool
+    from starlette.middleware.trustedhost import TrustedHostMiddleware
     from starlette.requests import ClientDisconnect
     from starlette.responses import JSONResponse, Response
     from starlette.routing import Route
 
-    from .app import host_middleware
+    from .app import _trusted_host_allowlist
     from .auth import protect, request_ids
     from .compat import openai_error
 
@@ -119,7 +120,7 @@ def build_app(fleet, stats, keys=None, cors_origins=(), mcp=False, host="127.0.0
             return Response(status_code=499)
         try:
             body = json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):
             return error(path, 400, "malformed JSON", "INVALID_JSON")
         if not isinstance(body, dict):
             return error(path, 400, "request body must be a JSON object", "INVALID_JSON")
@@ -188,6 +189,11 @@ def build_app(fleet, stats, keys=None, cors_origins=(), mcp=False, host="127.0.0
         if record is not None and not record.get("admin", False):
             return JSONResponse({"error": "admin key required", "code": "FORBIDDEN"}, status_code=403)
         return None
+
+    async def keys_route(request):
+        if (refusal := admin_refusal(request)) is not None:
+            return refusal
+        return JSONResponse({"keys": keys.usage() if keys else []})
 
     async def stats_route(request):
         if (refusal := admin_refusal(request)) is not None:
@@ -283,7 +289,7 @@ def build_app(fleet, stats, keys=None, cors_origins=(), mcp=False, host="127.0.0
     @asynccontextmanager
     async def lifespan(_app):
         async with AsyncExitStack() as stack:
-            client["http"] = await stack.enter_async_context(httpx.AsyncClient(timeout=120))
+            client["http"] = await stack.enter_async_context(httpx.AsyncClient(timeout=120, trust_env=False))
             if mcp_run:
                 await stack.enter_async_context(mcp_run())
             yield
@@ -293,23 +299,30 @@ def build_app(fleet, stats, keys=None, cors_origins=(), mcp=False, host="127.0.0
             *[Route(p, forward, methods=["POST"]) for p in SYSTEMONE + DECISIONS],
             Route("/v1/models", models),
             Route("/health", health),
+            Route("/v1/keys", keys_route),
             Route("/v1/stats", stats_route),
             Route("/metrics", metrics_route),
             *mcp_routes,
         ],
         lifespan=lifespan,
     )
-    return request_ids(protect(host_middleware(app, allowed_hosts), keys, cors_origins))
+    return request_ids(
+        TrustedHostMiddleware(protect(app, keys, cors_origins), allowed_hosts=_trusted_host_allowlist(allowed_hosts))
+    )
 
 
 class Gateway:
     """Runs build_app with uvicorn in a daemon thread on the configured host and port while serving is enabled."""
 
-    def __init__(self, fleet, settings_mod, stats):
+    def __init__(self, fleet, settings_mod, stats, key_file_owner=None):
         self.fleet, self.settings_mod, self.stats = fleet, settings_mod, stats
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.server = self.thread = self.snapshot = self.keys = None
         self.error = None
+        if key_file_owner is None:
+            owner_factory = getattr(settings_mod, "key_file_owner", None)
+            key_file_owner = owner_factory() if callable(owner_factory) else None
+        self.key_file_owner = key_file_owner
 
     def start(self):
         import uvicorn
@@ -326,14 +339,22 @@ class Gateway:
             if not config["enabled"]:
                 return self.status()
             host, port = config["host"], config["port"]
-            with socket.socket() as s:
+            try:
+                addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            except OSError:
+                addresses = []
+            for family, socktype, proto, _, address in addresses:
                 try:
-                    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                    s.bind((host, port))
+                    with socket.socket(family, socktype, proto) as s:
+                        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                        s.bind(address)
+                    break
                 except OSError:
-                    self.error = f"port {port} on {host} is in use"
-                    self.fleet.event("error", f"API server: {self.error}")
-                    return self.status()
+                    continue
+            else:
+                self.error = f"port {port} on {host} is in use"
+                self.fleet.event("error", f"API server: {self.error}")
+                return self.status()
             if config["mcp"]:
                 from basal.mcp_server import available
 
@@ -344,7 +365,10 @@ class Gateway:
                     return self.status()
             keys = None
             if config["require_key"]:
-                keys = ApiKeys(self.settings_mod.keys_file(self.fleet.internal_sha256()))
+                if self.key_file_owner is None:
+                    keys = ApiKeys(self.settings_mod.keys_file(self.fleet.internal_sha256()))
+                else:
+                    keys = ApiKeys(self.settings_mod.keys_file(self.fleet.internal_sha256(), owner=self.key_file_owner))
             app = build_app(self.fleet, self.stats, keys, config["cors_origins"], config["mcp"], host)
             server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level="warning"))
             thread = threading.Thread(target=server.run, name="basal-ui-gateway", daemon=True)
@@ -379,31 +403,37 @@ class Gateway:
         return True
 
     def restart(self):
-        if not self.stop():
-            return self.status()
-        return self.start()
+        with self.lock:
+            if not self.stop():
+                return self.status()
+            return self.start()
 
     def status(self):
-        config = self.settings_mod.serve_settings()
-        snapshot = self.snapshot
-        if snapshot is None and self.error is None and not config["enabled"]:
-            return None
-        current = {k: config[k] for k in SNAPSHOT_KEYS}
-        shown = snapshot or current
-        host = shown["host"]
-        url_host = host if host != "0.0.0.0" else self.fleet.lan_ip() or "127.0.0.1"
-        return {
-            "running": snapshot is not None,
-            "url": f"http://{url_host}:{shown['port']}" if snapshot else None,
-            "host": host,
-            "port": shown["port"],
-            "require_key": shown["require_key"],
-            "mcp": shown["mcp"],
-            "mcp_models": feature("mcp_models"),  # MCP tools take `model` and offer list_models (engine 2.5.0)
-            "models": [entry["id"] for entry in _api_entries(self.fleet)],
-            "restart_required": (snapshot != current) if config["enabled"] else snapshot is not None,
-            "error": self.error,
-        }
+        with self.lock:
+            if self.thread is not None and not self.thread.is_alive():
+                self.server = self.thread = self.snapshot = self.keys = None
+            config = self.settings_mod.serve_settings()
+            snapshot = self.snapshot
+            if snapshot is None and self.error is None and not config["enabled"]:
+                return None
+            current = {k: config[k] for k in SNAPSHOT_KEYS}
+            shown = snapshot or current
+            host = shown["host"]
+            url_host = host if host != "0.0.0.0" else self.fleet.lan_ip() or "127.0.0.1"
+            if ":" in url_host:
+                url_host = f"[{url_host}]"
+            return {
+                "running": snapshot is not None,
+                "url": f"http://{url_host}:{shown['port']}" if snapshot else None,
+                "host": host,
+                "port": shown["port"],
+                "require_key": shown["require_key"],
+                "mcp": shown["mcp"],
+                "mcp_models": feature("mcp_models"),  # MCP tools take `model` and offer list_models (engine 2.5.0)
+                "models": [entry["id"] for entry in _api_entries(self.fleet)],
+                "restart_required": (snapshot != current) if config["enabled"] else snapshot is not None,
+                "error": self.error,
+            }
 
     def key_usage(self) -> dict:
         keys = self.keys

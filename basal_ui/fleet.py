@@ -20,13 +20,16 @@ from . import catalog, hardware, settings
 from . import options as load_options
 from .compat import DECISIONS, child_request, openai_error_body
 from .history import make_record
-from .jobs import Jobs, LogBuffer, terminate
+from .jobs import Jobs, LogBuffer
+from .processes import child_environment, start_cancellable_process, terminate
 
 START_TIMEOUT_S = 1800  # --mode fast compiles for 4-17 minutes on the first start (README, Serving modes)
 MODEL_LOGS_KEPT = 10  # log buffers of unloaded models kept for the Logs view
 RSS_INTERVAL_S = 2  # `ps` runs at most this often for the resident memory of the children
 JOB_SHUTDOWN_S = 30  # shutdown waits this long for cancelled jobs before unloading the models
 READ_TIMEOUT_S = 600
+COMPARISON_TIMEOUT_S = 120
+COMPARISON_RESPONSE_MAX_BYTES = 16 * 1024 * 1024
 ENGINE_TIMEOUT_MARGIN_S = 30
 
 
@@ -110,6 +113,7 @@ class Downloads:
                 "error": None,
                 "ended": None,
                 "revision": revision,
+                "id": variant.id,
             }
             record["thread"] = threading.Thread(target=self._run, args=(record, variant, cache_dir), daemon=True)
             self.records[variant.repo] = record
@@ -119,13 +123,17 @@ class Downloads:
 
     def _run(self, record, variant, cache_dir):
         try:
-            record["path"] = catalog.download(variant, cache_dir, tqdm_class=record["bar"], revision=record["revision"])
-            self.event("info", f"download finished: {variant.repo}")
+            path = catalog.download(variant, cache_dir, tqdm_class=record["bar"], revision=record["revision"])
         except Exception as exc:  # reported in the UI and re-raised by a waiting load
-            record["error"] = exc
+            with self.lock:
+                record["error"] = exc
+                record["ended"] = time.monotonic()
             self.event("error", f"download failed: {variant.repo}: {exc}")
-        finally:
-            record["ended"] = time.monotonic()
+        else:
+            with self.lock:
+                record["path"] = path
+                record["ended"] = time.monotonic()
+            self.event("info", f"download finished: {variant.repo}")
 
     def alive(self, repo) -> bool:
         with self.lock:
@@ -140,10 +148,15 @@ class Downloads:
         now, out = time.monotonic(), {}
         with self.lock:
             for repo, record in list(self.records.items()):
-                failed = record["error"] is not None and now - record["ended"] < self.ERROR_KEEP_S
+                failed = (
+                    record["error"] is not None
+                    and record["ended"] is not None
+                    and now - record["ended"] < self.ERROR_KEEP_S
+                )
                 if record["thread"].is_alive() or failed:
                     done = record["bar"].done
                     out[repo] = {
+                        "id": record.get("id"),
                         "done_bytes": done,
                         "total_bytes": max(record["total"], done),
                         "error": str(record["error"]) if record["error"] is not None else None,
@@ -151,12 +164,6 @@ class Downloads:
                 else:
                     del self.records[repo]
         return out
-
-
-def _child_process_group():
-    if os.name == "posix":
-        return {"start_new_session": True}
-    return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
 
 
 def _child_settings(serve, calibration=None):
@@ -201,7 +208,7 @@ class Runner:
         self.model_path = None
         self.serve_snapshot = None  # the child settings the running basal-serve was started with
         self.extra_args, self.temporary, self.options = (), False, {}
-        self.local_only, self.remember, self.snapshot_override = False, True, None
+        self.local_only, self.remember, self.snapshot_override, self.startup_calibration = False, True, None, None
         self.generation = secrets.token_hex(16)
         self.health = {"reachable": None, "running": None, "queued": None}
         self.health_checked = 0.0
@@ -214,7 +221,7 @@ class Runner:
     def _poll_health(self, gen, url):
         health = {"reachable": False, "running": None, "queued": None}
         try:
-            response = httpx.get(url + "/health", timeout=0.5)
+            response = httpx.get(url + "/health", timeout=0.5, trust_env=False)
             data = response.json()
             status = data.get("status") if isinstance(data, dict) else None
             health["reachable"] = (response.status_code == 200 and status == "ok") or (
@@ -321,18 +328,30 @@ class Runner:
             self.mode = assessment.mode
             self.media_requested, self.media = media, []
             self.est_memory_bytes = assessment.est_memory_bytes
-            self.extra_args, self.temporary, self.options = tuple(extra_args), temporary, options
+            self.extra_args, self.temporary, self.options = tuple(extra_args), temporary, dict(options)
             self.local_only, self.snapshot_override, self.remember, self.model_path = (
                 local_only,
-                snapshot,
+                dict(snapshot) if snapshot is not None else None,
                 remember,
                 model_path,
             )
             gen = self.gen
             cache_dir = self.models_dir_fn()
             serve = {**self.settings_mod.serve_settings(), **(snapshot or {})}
+            calibration = (
+                snapshot.get("calibration")
+                if snapshot is not None
+                else None
+                if temporary
+                else self.settings_mod.calibration_selection().get(assessment.variant.id)
+            )
+            self.startup_calibration = calibration
         self._terminate(old)
-        threading.Thread(target=self._start, args=(assessment, gen, media, cache_dir, serve), daemon=True).start()
+        threading.Thread(
+            target=self._start,
+            args=(assessment, gen, media, cache_dir, serve),
+            daemon=True,
+        ).start()
         return self.status()
 
     def _update(self, gen, **fields):
@@ -345,7 +364,10 @@ class Runner:
             return True
 
     def _download(self, v, gen, cache_dir, revision=None):
-        record = self.downloads.start(v, cache_dir, revision=revision)
+        with self.lock:
+            if gen != self.gen:
+                return None
+            record = self.downloads.start(v, cache_dir, revision=revision)
         while record["thread"].is_alive():
             done = record["bar"].done
             if not self._update(gen, progress={"done_bytes": done, "total_bytes": max(v.weights_bytes or 0, done)}):
@@ -360,8 +382,17 @@ class Runner:
             return self.snapshot_override.get("calibration")
         return None if self.temporary else self.settings_mod.calibration_selection().get(v.id)
 
-    def _build_command(self, v, path, assessment, media, port, serve, calibration=None):
+    def _build_command(
+        self, v, path, assessment, media, port, serve, calibration=None, options=None, temporary=None, extra_args=None
+    ):
         """The child is private: loopback and a free port only basal-ui knows."""
+        if options is None:
+            options, temporary, extra_args = self.options, self.temporary, self.extra_args
+            calibration = self._calibration(v) if calibration is None else calibration
+        if temporary is None:
+            temporary = self.temporary
+        if extra_args is None:
+            extra_args = self.extra_args
         command = [
             sys.executable,
             "-m",
@@ -376,24 +407,22 @@ class Runner:
             "--port",
             str(port),
         ]
-        if calibration is None:
-            calibration = self._calibration(v)
         if calibration:
             command += ["--calibration", calibration]
-        if serve["log_decisions"] and not self.temporary:
+        if serve["log_decisions"] and not temporary:
             command += ["--log-decisions", serve["log_decisions"]]
-        if assessment.mode in ("vllm", "sglang") and self.options.get("max_len") is None:
+        if assessment.mode in ("vllm", "sglang") and options.get("max_len") is None:
             command += ["--max-len", str(serve["max_len"])]
-        if not media and assessment.mode == "mps" and self.platform_fn() != "apple" and not self.options.get("device"):
+        if not media and assessment.mode == "mps" and self.platform_fn() != "apple" and not options.get("device"):
             command += ["--device", "cpu"]
-        return command + load_options.args(self.options, assessment.mode) + list(self.extra_args)
+        return command + load_options.args(options, assessment.mode) + list(extra_args)
 
-    def _models_entry(self, media):
+    def _models_entry(self, media, base_url):
         """The child's GET /v1/models entry and, with media, its media kinds (required then, best effort else)."""
         attempts, error = (5 if media else 3), None
         for attempt in range(attempts):
             try:
-                response = httpx.get(self.base_url + "/v1/models", timeout=1)
+                response = httpx.get(base_url + "/v1/models", timeout=1, trust_env=False)
                 response.raise_for_status()
                 models = response.json().get("models", [])
                 entry = models[0] if models else None
@@ -409,14 +438,28 @@ class Runner:
     def _start(self, assessment, gen, media=False, cache_dir=None, serve=None):
         v = assessment.variant
         serve = serve or self.settings_mod.serve_settings()
+        with self.lock:
+            if gen != self.gen:
+                return
+            options = dict(self.options)
+            model_path = self.model_path
+            local_only = self.local_only
+            temporary = self.temporary
+            extra_args = self.extra_args
+            remember = self.remember
+            calibration = self.startup_calibration
         try:
-            revision = self.options.get("revision")
+            with self.lock:
+                if gen != self.gen:
+                    return
+            revision = options.get("revision")
             path = (
-                Path(self.model_path)
-                if self.model_path is not None
-                else catalog.is_downloaded(v, cache_dir, revision=revision)
+                Path(model_path) if model_path is not None else catalog.is_downloaded(v, cache_dir, revision=revision)
             )
-            if path is None and (self.local_only or v.local_dir is not None):
+            with self.lock:
+                if gen != self.gen:
+                    return
+            if path is None and (local_only or v.local_dir is not None):
                 raise RuntimeError("downloaded model files are missing; this operation never downloads")
             path = path or self._download(v, gen, cache_dir, revision)
             if path is None:
@@ -424,47 +467,45 @@ class Runner:
             with socket.socket() as s:
                 s.bind(("127.0.0.1", 0))
                 port = s.getsockname()[1]
-            calibration = self._calibration(v)
-            command = self._build_command(v, path, assessment, media, port, serve, calibration or False)
+            command = self._build_command(
+                v, path, assessment, media, port, serve, calibration, options, temporary, extra_args
+            )
             with self.lock:
                 if gen != self.gen:
                     return
                 self.loaded_path = str(path)
                 self.state, self.progress, self.command = "starting", None, command
                 self.base_url = f"http://127.0.0.1:{port}"
+                base_url = self.base_url
                 self.serve_snapshot = _child_settings(serve, calibration)
-                self.process = proc = subprocess.Popen(
+                process = start_cancellable_process(
                     command,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    bufsize=1,
-                    env={
-                        **os.environ,
-                        **({"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"} if self.local_only else {}),
-                    },
-                    **_child_process_group(),
+                    env=child_environment({"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"} if local_only else {}),
                 )
-                self.log_thread = log_thread = threading.Thread(target=self._read_logs, args=(proc,), daemon=True)
+                self.process = proc = process.proc
+                self.log_thread = log_thread = threading.Thread(target=self._read_logs, args=(process,), daemon=True)
                 log_thread.start()
             self.event("info", f"{v.id}: basal-serve starting on 127.0.0.1:{port}: {shlex.join(map(str, command))}")
             deadline = time.monotonic() + START_TIMEOUT_S
             while time.monotonic() < deadline:
+                with self.lock:
+                    if gen != self.gen:
+                        return
                 if proc.poll() is not None:
                     raise RuntimeError(self._exit_error(proc, log_thread))
                 try:
-                    if httpx.get(self.base_url + "/health", timeout=1).status_code == 200:
-                        entry, media_kinds = self._models_entry(media)
+                    if httpx.get(base_url + "/health", timeout=1, trust_env=False).status_code == 200:
+                        with self.lock:
+                            if gen != self.gen:
+                                return
+                        entry, media_kinds = self._models_entry(media, base_url)
                         if entry is not None and "certified" not in entry:  # basal-serve 2.4.1 does not report them
                             # (2.5.0 does, from the calibration it applies; absent on a calibration mismatch: {})
                             from .calibration import served_certified
 
                             entry = {
                                 **entry,
-                                "certified": served_certified(entry, path, assessment.mode, self.options, calibration),
+                                "certified": served_certified(entry, path, assessment.mode, options, calibration),
                             }
                         if entry is not None and "context" not in entry:
                             from basal.server import parser
@@ -484,33 +525,39 @@ class Runner:
                             self.state, self.media = "ready", media_kinds
                             self.models_entry, self.ready_at = entry, time.time()
                             self.last_used = time.monotonic()
-                            if not self.temporary and self.remember:
-                                self.settings_mod.remember_loaded(v.id, media, self.options)
+                            if not temporary and remember:
+                                self.settings_mod.remember_loaded(v.id, media, options)
                         self.event("info", f"{v.id}: ready")
                         return
                 except httpx.HTTPError:
                     pass
-                if gen != self.gen:
-                    return
+                with self.lock:
+                    if gen != self.gen:
+                        return
                 time.sleep(0.5)
             raise RuntimeError(f"basal-serve did not become healthy within {START_TIMEOUT_S} s")
         except Exception as exc:  # any failure of this load is shown in the UI
-            proc = None
+            proc, current = None, False
             with self.lock:
                 if gen == self.gen:
+                    current = True
                     proc = self.process
                     self.process = None
                     self.gen += 1
                     self.state, self.error = "error", str(exc)
-            if proc is not None or self.state == "error":
+            if current:
                 self.event("error", f"{v.id}: {exc}")
             self._terminate(proc)
 
-    def _read_logs(self, proc):
-        for line in proc.stdout:
-            self.log.append(line.rstrip())
-            if "basal: warning:" in line and "its temperatures and certified thresholds may not hold" in line:
-                proc.calibration_origin_warning = line.rstrip()
+    def _read_logs(self, process):
+        proc = process.proc
+        try:
+            for line in proc.stdout:
+                self.log.append(line.rstrip())
+                if "basal: warning:" in line and "its temperatures and certified thresholds may not hold" in line:
+                    proc.calibration_origin_warning = line.rstrip()
+        finally:
+            process.close_pipe()
 
     def _exit_error(self, proc, log_thread):
         # A descendant may keep stdout open after the child exits; never block status indefinitely.
@@ -552,7 +599,10 @@ class Runner:
             return reply
         response = reply(
             httpx.post(
-                self._url("/v1/systemone"), json=child_body, timeout=httpx.Timeout(120, read=self.read_timeout())
+                self._url("/v1/systemone"),
+                json=child_body,
+                timeout=httpx.Timeout(120, read=self.read_timeout()),
+                trust_env=False,
             )
         )
         response.extensions["basal.inference"] = True
@@ -606,9 +656,13 @@ class CascadeRunner:
             gen = self.gen
             if self.state != "starting":
                 raise RuntimeError("cascade start cancelled")
-        with socket.socket() as sock:
+        sock = socket.socket()
+        try:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
+        except Exception:
+            sock.close()
+            raise
         base_url = f"http://127.0.0.1:{port}"
         argv = [
             sys.executable,
@@ -629,8 +683,7 @@ class CascadeRunner:
                 argv += ["--blend", members[level["model"]]]
             argv += ["--blend-weights", *map(str, self.spec["weights"])]
         fallback = self.spec.get("fallback")
-        env = os.environ.copy()
-        env.pop("BASAL_FALLBACK_API_KEY", None)
+        env = child_environment()
         if fallback:
             argv += [
                 "--fallback",
@@ -651,19 +704,10 @@ class CascadeRunner:
                 if gen != self.gen:
                     raise RuntimeError("cascade start cancelled")
                 self.command, self.base_url = argv, base_url
-                self.process = proc = subprocess.Popen(
-                    argv,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    env=env,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    bufsize=1,
-                    **_child_process_group(),
-                )
-            threading.Thread(target=self._read_logs, args=(proc,), daemon=True).start()
+                process = start_cancellable_process(argv, env=env)
+                self.process = proc = process.proc
+                sock.close()
+            threading.Thread(target=self._read_logs, args=(process,), daemon=True).start()
             deadline = time.monotonic() + START_TIMEOUT_S
             while time.monotonic() < deadline:
                 with self.lock:
@@ -672,17 +716,30 @@ class CascadeRunner:
                 if proc.poll() is not None:
                     raise RuntimeError(f"basal-router exited ({proc.returncode}): {self.log.last() or ''}")
                 try:
-                    if httpx.get(base_url + "/health", timeout=0.5).status_code == 200:
-                        with self.lock:
-                            if gen != self.gen:
-                                raise RuntimeError("cascade start cancelled")
-                            self.state, self.ready_at = "ready", time.time()
-                        return self
-                except httpx.HTTPError:
+                    response = httpx.get(base_url + "/health", timeout=0.5, trust_env=False)
+                    if response.status_code == 200:
+                        health = response.json()
+                        if (
+                            isinstance(health, dict)
+                            and health.get("status") == "ok"
+                            and isinstance(health.get("ready"), int)
+                            and health["ready"] > 0
+                            and isinstance(health.get("pools"), dict)
+                            and isinstance(health["pools"].get("main"), int)
+                            and health["pools"]["main"] > 0
+                            and health.get("pid") in (None, proc.pid)
+                        ):
+                            with self.lock:
+                                if gen != self.gen:
+                                    raise RuntimeError("cascade start cancelled")
+                                self.state, self.ready_at = "ready", time.time()
+                            return self
+                except (httpx.HTTPError, ValueError):
                     pass
                 time.sleep(0.2)
             raise RuntimeError(f"basal-router did not become healthy within {START_TIMEOUT_S} s")
         except Exception as exc:
+            sock.close()
             proc = None
             with self.lock:
                 if gen == self.gen:
@@ -692,9 +749,12 @@ class CascadeRunner:
             Runner._terminate(proc)
             raise
 
-    def _read_logs(self, proc):
-        for line in proc.stdout:
-            self.log.append(line.rstrip())
+    def _read_logs(self, process):
+        try:
+            for line in process.proc.stdout:
+                self.log.append(line.rstrip())
+        finally:
+            process.close_pipe()
 
     @property
     def pid(self):
@@ -759,7 +819,9 @@ class CascadeRunner:
         if child_body is None:
             return reply
         timeout = httpx.Timeout(120, read=self.read_timeout())
-        return self._reply(httpx.post(self._url("/v1/systemone"), json=child_body, timeout=timeout), reply)
+        return self._reply(
+            httpx.post(self._url("/v1/systemone"), json=child_body, timeout=timeout, trust_env=False), reply
+        )
 
     async def adecide(self, client, body, path="/v1/systemone", timeout=None):
         child_body, reply = child_request(path, body)
@@ -857,7 +919,7 @@ class ComparisonRunner:
         return None, payload, headers
 
     def _reply(self, response, body):
-        from .compat import comparison_response, decisions_to_systemone, systemone_media
+        from .compat import comparison_response, decisions_to_systemone
 
         if response.status_code != 200:
             status = response.status_code if response.status_code >= 400 else 502
@@ -869,7 +931,9 @@ class ComparisonRunner:
             try:
                 data = response.json()
                 if self.server.get("decisions_url"):
-                    data = decisions_to_systemone(data, {**systemone_media(body), "model": self.model_name})
+                    request = {key: value for key, value in body.items() if key not in {"media", "images", "audio"}}
+                    request["model"] = self.model_name
+                    data = decisions_to_systemone(data, request)
                 data = comparison_response(data, body, self.model_name)
                 response = httpx.Response(200, json=data)
             except (ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError):
@@ -884,14 +948,53 @@ class ComparisonRunner:
         if refusal is not None:
             return refusal
         url = self.server.get("decisions_url") or self.base_url + "/v1/systemone"
-        return self._reply(httpx.post(url, json=payload, headers=headers, timeout=120), body)
+        request = httpx.Request("POST", url)
+        try:
+            deadline = time.monotonic() + COMPARISON_TIMEOUT_S
+            timeout = httpx.Timeout(1, connect=1, write=1, pool=1)
+            with httpx.stream("POST", url, json=payload, headers=headers, timeout=timeout, trust_env=False) as upstream:
+                content = bytearray()
+                for chunk in upstream.iter_bytes():
+                    if time.monotonic() >= deadline:
+                        return self._reply(httpx.Response(502, request=request), body)
+                    if len(content) + len(chunk) > COMPARISON_RESPONSE_MAX_BYTES:
+                        return self._reply(httpx.Response(502, request=request), body)
+                    content.extend(chunk)
+                response = httpx.Response(
+                    upstream.status_code, headers=upstream.headers, content=bytes(content), request=request
+                )
+        except httpx.HTTPError:
+            response = httpx.Response(502, request=request)
+        return self._reply(response, body)
 
     async def adecide(self, client, body, path="/v1/systemone", timeout=None):
         refusal, payload, headers = await asyncio.to_thread(self._prepare, body)
         if refusal is not None:
             return refusal
         url = self.server.get("decisions_url") or self.base_url + "/v1/systemone"
-        response = await client.post(url, json=payload, headers=headers, timeout=120 if timeout is None else timeout)
+        request = httpx.Request("POST", url)
+
+        async def fetch():
+            async with client.stream(
+                "POST",
+                url,
+                json=payload,
+                headers=headers,
+                timeout=timeout if timeout is not None else COMPARISON_TIMEOUT_S,
+            ) as upstream:
+                content = bytearray()
+                async for chunk in upstream.aiter_bytes():
+                    if len(content) + len(chunk) > COMPARISON_RESPONSE_MAX_BYTES:
+                        return httpx.Response(502, request=request)
+                    content.extend(chunk)
+                return httpx.Response(
+                    upstream.status_code, headers=upstream.headers, content=bytes(content), request=request
+                )
+
+        try:
+            response = await asyncio.wait_for(fetch(), timeout=COMPARISON_TIMEOUT_S)
+        except (httpx.HTTPError, asyncio.TimeoutError):
+            response = httpx.Response(502, request=request)
         return await asyncio.to_thread(self._reply, response, body)
 
 
@@ -924,7 +1027,9 @@ class Fleet:
         self.inflight: dict[object, tuple[str, str, float]] = {}  # each request being answered: (model, source, start)
         self.stopping = False
         self.temporary: dict[str, Runner] = {}  # private children of jobs (basal-calibrate's uncalibrated server)
+        self.reservation_tokens: dict[str, object] = {}
         self.reserved: dict[str, int] = {}  # memory of models a job loads into basal-ui's own process
+        self.reservation_replacements: dict[str, str] = {}
         self._lan_ip = None
         self.retiring: dict[Runner, int | None] = {}  # unloaded runners whose child is still being terminated
         self._rss_cache = (0.0, {})
@@ -964,13 +1069,22 @@ class Fleet:
                 try:
                     key = self.settings_mod.decision_secret(server_id)
                     headers = {"Authorization": f"Bearer {key}"} if key else {}
-                    health = httpx.get(server["base_url"] + "/health", headers=headers, timeout=2)
+                    health = httpx.get(server["base_url"] + "/health", headers=headers, timeout=2, trust_env=False)
                     if health.status_code in (200, 403, 404, 405):
-                        response = httpx.get(server["base_url"] + "/v1/models", headers=headers, timeout=2)
+                        response = httpx.get(
+                            server["base_url"] + "/v1/models", headers=headers, timeout=2, trust_env=False
+                        )
                         if response.status_code == 200:
                             payload = response.json()
                             entries = payload.get("data", payload.get("models")) if isinstance(payload, dict) else None
                             valid = isinstance(entries, list)
+                            if valid:
+                                valid = all(
+                                    isinstance(entry, dict)
+                                    and isinstance(entry.get("id") or entry.get("name"), str)
+                                    and bool(entry.get("id") or entry.get("name"))
+                                    for entry in entries
+                                )
                             if not valid:
                                 entries = []
                         elif response.status_code == 404 and server.get("decisions_url"):
@@ -1062,6 +1176,8 @@ class Fleet:
                         raise RuntimeError("fine-tune output is pending cleanup")
 
     def _check_job_start(self, kind, target):
+        if self.stopping:
+            raise RuntimeError("app is shutting down")
         self._check_finetune_delete()
         if self.engine_addon_installing and (kind != "engine-addon" or target != self._engine_addon_job_target):
             raise RuntimeError("jobs are unavailable during Engine add-on installation")
@@ -1094,7 +1210,15 @@ class Fleet:
             sum(r.est_memory_bytes or 0 for r in self.runners.values() if r.state not in ("idle", "error"))
             + sum(r.est_memory_bytes or 0 for r in self.temporary.values() if r.state not in ("idle", "error"))
             + sum(est or 0 for est in self.retiring.values())
-            + sum(self.reserved.values())
+            + sum(
+                est or 0
+                for key, est in self.reserved.items()
+                if key not in self.reservation_replacements and key not in self.reservation_replacements.values()
+            )
+            + sum(
+                max(self.reserved.get(new, 0), self.reserved.get(old, 0))
+                for new, old in self.reservation_replacements.items()
+            )
         )
         return {
             "budget_bytes": budget,
@@ -1106,13 +1230,17 @@ class Fleet:
             "over": committed > budget - config["reserve_bytes"],
         }
 
-    def check_budget(self, needed):
-        """RuntimeError when `needed` more bytes would go over the memory budget (call under the fleet lock)."""
-        memory = self._memory()  # an errored load being replaced has no process and does not count
+    def check_budget(self, needed, replacing=None, *, excluding=()):
+        """Raise when `needed` exceeds the budget, optionally replacing one active runner and excluding reservation
+        keys (call under the fleet lock)."""
+        memory = self._memory()
+        committed = memory["committed_bytes"] - sum(self.reserved.get(key, 0) for key in excluding)
+        if replacing is not None and replacing.state not in ("idle", "error"):
+            committed -= replacing.est_memory_bytes or 0
         limit = memory["budget_bytes"] - memory["reserve_bytes"]
-        if memory["committed_bytes"] + (needed or 0) > limit:
+        if committed + (needed or 0) > limit:
             raise RuntimeError(
-                f"over memory budget: {_fmt(memory['committed_bytes'])} loaded + {_fmt(needed or 0)} needed > "
+                f"over memory budget: {_fmt(committed)} loaded + {_fmt(needed or 0)} needed > "
                 f"{_fmt(limit)} ({_fmt(memory['budget_bytes'])} budget − {_fmt(memory['reserve_bytes'])} kept "
                 "free); unload a model or raise the budget"
             )
@@ -1168,20 +1296,35 @@ class Fleet:
             with self.lock:
                 self.retiring.pop(runner, None)
 
-    def reserve(self, kind, needed):
+    def reserve(self, kind, needed, owner=None, *, replacing=None):
         """Count `needed` bytes for a job that loads a model into basal-ui's own process (RuntimeError over the
-        budget); release(kind) frees them."""
+        budget); release(kind) frees them. An optional owner makes release conditional on the same reservation;
+        `replacing` accounts old and new reservations as a handoff while the old one is still draining."""
         with self.lock:
             self._check_addon_maintenance()
             self._check_finetune_delete()
             if kind in self.reserved:
                 raise RuntimeError(f"a {kind} job already holds memory")
-            self.check_budget(needed)
+            if replacing not in self.reserved:
+                replacing = None
+            self.check_budget(needed, excluding=(replacing,) if replacing is not None else ())
             self.reserved[kind] = needed or 0
+            if replacing is not None:
+                self.reservation_replacements[kind] = replacing
+            if owner is not None:
+                self.reservation_tokens[kind] = owner
 
-    def release(self, kind):
+    def release(self, kind, owner=None):
         with self.lock:
+            if owner is not None and self.reservation_tokens.get(kind) is not owner:
+                return False
             self.reserved.pop(kind, None)
+            self.reservation_replacements.pop(kind, None)
+            for new, old in list(self.reservation_replacements.items()):
+                if old == kind:
+                    del self.reservation_replacements[new]
+            self.reservation_tokens.pop(kind, None)
+            return True
 
     def load(self, assessment, media=False, options=None, _reservation=None, **runner_options):
         """_reservation: the memory restart() reserved; that restart also holds the model in maintenance."""
@@ -1420,7 +1563,7 @@ class Fleet:
                     continue
                 gen, url, last_used, expected_timeout = runner.gen, runner.base_url, runner.last_used, timeout
             try:
-                response = httpx.get(url + "/health", timeout=0.5)
+                response = httpx.get(url + "/health", timeout=0.5, trust_env=False)
                 response.raise_for_status()
                 health = response.json()
                 if not isinstance(health, dict) or health.get("status") != "ok":
@@ -1495,10 +1638,11 @@ class Fleet:
                 raise RuntimeError("Comparison models cannot be restarted")
             if options is None:
                 options = current.options
+            self.check_budget(assessment.est_memory_bytes, replacing=current)
             stopped = self._detach_cascades(model_id, "restarted")
             proc, est = current.detach()
             self.runners.pop(model_id)
-            self.retiring[current] = est
+            self.retiring[current] = max(est or 0, assessment.est_memory_bytes or 0)
             self.draining.add(model_id)
             # The existing remembered model remains available for auto-load after the restart.
         self.event("info", f"restart: {model_id}")
@@ -1535,14 +1679,16 @@ class Fleet:
         for server_id in server_ids:
             self._poll_decision_server(server_id)
         with self.lock:
-            runners = list(self.runners.values())
-        rss = self._rss() if any(r.process for r in runners) else {}
+            runners = dict(self.runners)
+        rss = self._rss() if any(runner.process for runner in runners.values()) else {}
         models = []
-        for runner in runners:
-            runner.rss_bytes = rss.get(runner.pid) if runner.pid else None
-            models.append(runner.status())
-        now = time.monotonic()
         with self.lock:
+            for model_id, runner in runners.items():
+                if self.runners.get(model_id) is not runner:
+                    continue
+                runner.rss_bytes = rss.get(runner.pid) if runner.pid else None
+                models.append(runner.status())
+            now = time.monotonic()
             memory = self._memory(sum(m["rss_bytes"] or 0 for m in models if m.get("kind") != "cascade"))
             inflight = list(self.inflight.values())
             idle_unloads = dict(self.idle_unloads)
@@ -1559,6 +1705,29 @@ class Fleet:
             "memory": memory,
             "jobs": self.jobs.states(),
         }
+
+    def memory_snapshot(self):
+        """Return cached child RSS and lightweight native runner state without status probes or settings reads."""
+        with self.lock:
+            runners = [runner for runner in self.runners.values() if isinstance(runner, Runner)]
+            rss = dict(self._rss())
+        result = []
+        for runner in runners:
+            with runner.lock:
+                if runner.state == "idle":
+                    continue
+                result.append(
+                    {
+                        "id": runner.model,
+                        "kind": "basal",
+                        "state": runner.state,
+                        "pid": runner.pid,
+                        "rss_bytes": rss.get(runner.pid) if runner.pid else None,
+                        "base_url": runner.base_url,
+                        "mode": runner.mode,
+                    }
+                )
+        return result
 
     def _rss(self):
         """rss_by_pgid() at most every RSS_INTERVAL_S: the UI polls every second while a model loads."""
@@ -1627,18 +1796,41 @@ class Fleet:
                 for r in [*self.runners.values(), *self.temporary.values()]
             )
 
+    def maintenance_blockers(self, *, include_transient=False):
+        """Return the first active blocker while the caller holds ``Fleet.lock``.
+
+        The checks short-circuit in maintenance order, avoiding later download or job locks once activity already
+        prevents maintenance. Add-on installation includes shutdown, active requests, retiring runners and leases.
+        """
+        if include_transient and self.stopping:
+            return "stopping"
+        if include_transient and self.engine_addon_installing:
+            return "engine_addon_installing"
+        if any(not isinstance(runner, ComparisonRunner) for runner in self.runners.values()):
+            return "runners"
+        if self.temporary:
+            return "temporary"
+        if self.downloads.any_alive():
+            return "downloads"
+        if include_transient and self.inflight:
+            return "inflight"
+        if self.reserved:
+            return "reserved"
+        if self.finetune_deleting:
+            return "finetune_deleting"
+        if include_transient and self.retiring:
+            return "retiring"
+        if include_transient and self.leases:
+            return "leases"
+        if self.jobs.running():
+            return "jobs"
+        return None
+
     def while_idle(self, fn):
         """fn() with no model, job child and download running, atomically with load()."""
         with self.lock:
             self._check_addon_maintenance()
-            if (
-                any(not isinstance(r, ComparisonRunner) for r in self.runners.values())
-                or self.temporary
-                or self.downloads.any_alive()
-                or self.reserved
-                or self.finetune_deleting
-                or self.jobs.running()
-            ):
+            if self.maintenance_blockers() is not None:
                 raise RuntimeError("unload every model before changing the models directory")
             return fn()
 

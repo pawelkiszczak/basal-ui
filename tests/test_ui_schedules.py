@@ -3,7 +3,7 @@ from datetime import datetime
 
 import pytest
 
-from basal_ui import schedules, settings
+from basal_ui import schedules, settings, storage
 from tests import test_ui_batch
 
 client = test_ui_batch.client  # reuse the real basal-run and child fixture
@@ -114,8 +114,24 @@ def test_daily_catchup_and_empty_scan_clock(tmp_path, monkeypatch):
     scheduler.run_due(datetime(2026, 11, 6, 9))
     assert not scheduler._due(spec, datetime(2026, 11, 6, 9, 1))
     assert scheduler._due(spec, datetime(2026, 11, 6, 10))
+    spec["interval"] = {"daily_at": "23:59"}
     spec["catch_up"] = False
-    assert not scheduler._due(spec, datetime(2026, 11, 8, 9))
+
+    def reset_last_scan(state):
+        state["last_scan"] = datetime(2026, 11, 6, 9).timestamp()
+        state.pop("scan", None)
+
+    settings.update_schedule_state("nightly", reset_last_scan)
+    assert scheduler._due(spec, datetime(2026, 11, 7, 0, 3, 59))
+    settings.update_schedule_state(
+        "nightly", lambda state: state.update(last_scan=datetime(2026, 11, 6, 23, 59).timestamp())
+    )
+    assert not scheduler._due(spec, datetime(2026, 11, 7, 0, 4))
+    assert scheduler._due(spec, datetime(2026, 11, 7, 23, 59, 59))
+    settings.update_schedule_state(
+        "nightly", lambda state: state.update(last_scan=datetime(2026, 11, 7, 23, 59).timestamp())
+    )
+    assert not scheduler._due(spec, datetime(2026, 11, 8, 0, 0, 1))
 
 
 def test_history_stem_rotation_and_corruption(tmp_path, monkeypatch):
@@ -322,18 +338,57 @@ def test_cancel_does_not_replace_output(client, child, tmp_path, monkeypatch, sh
     job = scheduler.active[2]
     job.thread.join(30)
     assert not job.thread.is_alive()
-    if shutdown:
-        scheduler.shutdown()
-    else:
-        scheduler.run_due(1001)
+    scheduler.shutdown()
     assert list(outputs.iterdir()) == [destination]
     assert destination.read_text() == "prior answers"
     row = client.get("/api/schedules/nightly/runs").json()["runs"][0]
     assert row["cancelled"] == ("cancelled during shutdown" if shutdown else "cancelled by user")
     state = settings.schedule_state("nightly")
-    if shutdown:
-        assert state["scan"]["items"] == [str(inputs / "a.jsonl")]
-        assert not state.get("processed")
+    assert not state.get("processed")
+    assert state["scan"]["items"] == [str(inputs / "a.jsonl")]
+
+
+def test_cancelled_schedule_input_retries_without_changing_signature(client, child, tmp_path, monkeypatch):
+    import threading
+
+    inputs, outputs = tmp_path / "input", tmp_path / "output"
+    inputs.mkdir()
+    outputs.mkdir()
+    source = inputs / "a.jsonl"
+    source.write_text(item())
+    assert client.post("/api/schedules", json=definition(inputs, outputs)).status_code == 201
+    scheduler = client.app.state.schedules
+    entered = threading.Event()
+    original = scheduler.fleet.decide_runner
+
+    def held(*args, **kwargs):
+        entered.set()
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(scheduler.fleet, "decide_runner", held)
+    child.gate.clear()
+    assert scheduler.run_due(1000)["status"] == "started"
+    assert entered.wait(10)
+    client.delete("/api/batch")
+    child.gate.set()
+    cancelled = scheduler.active[2]
+    cancelled.thread.join(30)
+    assert not cancelled.thread.is_alive()
+    assert scheduler.run_due(1001)["status"] == "started"
+    retried = scheduler.active[2]
+    retried.thread.join(30)
+    assert not retried.thread.is_alive()
+    scheduler.run_due(1002)
+    runs = client.get("/api/schedules/nightly/runs").json()["runs"]
+    assert len(runs) == 2
+    cancelled = next(row for row in runs if row.get("cancelled"))
+    completed = next(row for row in runs if not row.get("cancelled"))
+    assert cancelled["cancelled"] == "cancelled by user" and completed["errors"] == 0
+    assert (outputs / "a.answers.jsonl").exists()
+    assert settings.schedule_state("nightly")["processed"][str(source.resolve())] == [
+        source.stat().st_size,
+        source.stat().st_mtime_ns,
+    ]
 
 
 def test_concurrent_process_updates_preserve_schedules(tmp_path, monkeypatch):
@@ -448,7 +503,7 @@ def test_edit_and_delete_do_not_drop_active_completion(client, child, tmp_path, 
     assert client.get("/api/schedules/nightly/runs").json()["runs"][0]["rows"] == 1
 
 
-def test_symlink_input_keeps_matching_name(client, tmp_path):
+def test_symlink_input_is_not_scanned(client, tmp_path):
     inputs, outputs = tmp_path / "i", tmp_path / "o"
     inputs.mkdir()
     outputs.mkdir()
@@ -456,14 +511,8 @@ def test_symlink_input_keeps_matching_name(client, tmp_path):
     source.write_text(item())
     (inputs / "export.jsonl").symlink_to(source)
     assert client.post("/api/schedules", json=definition(inputs, outputs)).status_code == 201
-    scheduler = client.app.state.schedules
-    assert scheduler.run_due(1000)["status"] == "started"
-    job = scheduler.active[2]
-    job.thread.join(30)
-    assert not job.thread.is_alive()
-    scheduler.run_due(1001)
-    assert (outputs / "export.answers.jsonl").is_file()
-    assert not (outputs / "target.answers.jsonl").exists()
+    assert client.app.state.schedules.run_due(1000)["status"] == "no_new_files"
+    assert not list(outputs.iterdir())
 
 
 def test_publication_recovers_checkpoint_after_restart(tmp_path, monkeypatch):
@@ -507,6 +556,45 @@ def test_publication_recovers_checkpoint_after_restart(tmp_path, monkeypatch):
     assert recovered["reason"] == "recovered after interruption" and recovered["duration"] is None
     schedules.Schedules(settings, object(), None)
     assert len(settings.schedule_history()) == 1
+
+
+def test_publication_recovery_keeps_intent_after_transient_output_lstat_error(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.setenv("BASAL_UI_CONFIG", str(tmp_path / "settings.json"))
+    scheduler = schedules.Schedules(settings, object(), None)
+    spec = scheduler.create(definition(tmp_path, tmp_path))
+    output = tmp_path / "input.answers.jsonl"
+    temporary = tmp_path / ".basal-ui-schedule-recovery.jsonl"
+    temporary.write_text("pending")
+    row = {
+        "run_id": "unreadable",
+        "schedule": spec["id"],
+        "model": "mini",
+        "file": str(tmp_path / "input.jsonl"),
+        "at": 123,
+        "duration": 0,
+        "output": str(output),
+        "rows": 1,
+        "errors": 0,
+    }
+    settings.begin_schedule_publication(spec, row, temporary)
+    data = settings.load()
+    data["schedule_publications"]["unreadable"]["owner_pid"] = 2**30
+    settings.save(data)
+    original_lstat = Path.lstat
+
+    def fail_output_lstat(path):
+        if path == output:
+            raise PermissionError("temporarily unreadable")
+        return original_lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", fail_output_lstat)
+    settings.recover_schedule_publications()
+
+    assert "unreadable" in settings.load()["schedule_publications"]
+    assert temporary.exists()
+    assert settings.schedule_history() == []
 
 
 @pytest.mark.parametrize(
@@ -731,17 +819,18 @@ def test_missing_directory_counts_errors_and_pauses(client, tmp_path):
     assert client.post("/api/schedules/nightly/pause").json()["paused"]
 
 
-def test_output_symlink_to_input_is_refused(client, tmp_path):
+def test_output_symlink_outside_destination_is_refused(client, tmp_path):
     inputs, outputs = tmp_path / "i", tmp_path / "o"
     inputs.mkdir()
     outputs.mkdir()
-    source = inputs / "a.jsonl"
-    source.write_text(item())
-    (outputs / "a.answers.jsonl").symlink_to(source)
+    (inputs / "a.jsonl").write_text(item())
+    outside = tmp_path / "outside.jsonl"
+    outside.write_text("outside")
+    (outputs / "a.answers.jsonl").symlink_to(outside)
     assert client.post("/api/schedules", json=definition(inputs, outputs, overwrite=True)).status_code == 201
     assert client.app.state.schedules.run_due(1000)["status"] == "failed"
-    assert source.read_text() == item()
-    assert "output must not be the input file" in client.get("/api/schedules/nightly/runs").json()["runs"][0]["error"]
+    assert outside.read_text() == "outside"
+    assert "symbolic link" in client.get("/api/schedules/nightly/runs").json()["runs"][0]["error"]
 
 
 def test_run_now_queues_behind_manual_batch(client, child, tmp_path, monkeypatch):
@@ -938,6 +1027,18 @@ def test_nested_json_is_recorded_at_physical_line_without_inference(client, chil
     assert child.seen == [] and list(outputs.iterdir()) == []
 
 
+def test_every_scheduled_row_is_validated_before_inference(client, child, tmp_path):
+    inputs, outputs = tmp_path / "i", tmp_path / "o"
+    inputs.mkdir()
+    outputs.mkdir()
+    (inputs / "a.jsonl").write_text(item("valid") + json.dumps({"state": "missing question", "options": ["a", "b"]}))
+    assert client.post("/api/schedules", json=definition(inputs, outputs)).status_code == 201
+    assert client.app.state.schedules.run_due(1000)["status"] == "failed"
+    run = client.get("/api/schedules/nightly/runs").json()["runs"][0]
+    assert "line 2" in run["error"] and "question must be a string" in run["error"]
+    assert child.seen == [] and not list(outputs.iterdir())
+
+
 def test_schedule_reads_fail_closed_for_corrupt_and_transient_unreadable_settings(tmp_path, monkeypatch):
     config = tmp_path / "settings.json"
     monkeypatch.setenv("BASAL_UI_CONFIG", str(config))
@@ -1056,7 +1157,7 @@ def test_cancel_drains_incomplete_proxy_connections_without_abandoning_inference
     try:
         header.sendall(b"POST /v1/systemone HTTP/1.1\r\nHost: 127.0.0.1")
         body.sendall(
-            f"POST /v1/systemone HTTP/1.1\r\nHost: 127.0.0.1:{target.port}\r\nContent-Length: 100\r\n\r\n{{".encode()
+            f"POST {target.path}/v1/systemone HTTP/1.1\r\nHost: 127.0.0.1:{target.port}\r\nContent-Length: 100\r\n\r\n{{".encode()
         )
         assert httpx.post(url + "/v1/systemone", headers={"Host": "evil.example"}, json={}).status_code == 403
         client.delete("/api/batch")
@@ -1197,7 +1298,7 @@ def test_restart_does_not_readmit_settled_skip_when_output_disappears(client, ch
     assert [body["state"] for _, body in child.seen][-2:] == ["c", "b"]
 
 
-def test_restart_does_not_readmit_changed_settled_symlink_before_remaining_queue(client, child, tmp_path):
+def test_changed_symlink_target_is_not_read_as_scheduled_input(client, child, tmp_path):
     inputs, outputs = tmp_path / "i", tmp_path / "o"
     inputs.mkdir()
     outputs.mkdir()
@@ -1215,20 +1316,12 @@ def test_restart_does_not_readmit_changed_settled_symlink_before_remaining_queue
     assert scheduler.run_due(1000)["status"] == "started"
     scheduler.active[2].thread.join(30)
     scheduler.shutdown()
-    assert settings.schedule_state("nightly")["scan"]["items"] == [str(inputs / "c.jsonl")]
+    assert settings.schedule_state("nightly")["scan"]["items"] == []
     target.write_text(item("changed b"))
     restarted = schedules.Schedules(settings, scheduler.fleet, scheduler.start_batch)
-    assert restarted.run_due(1100)["status"] == "started"
-    restarted.active[2].thread.join(30)
-    restarted.run_due(1101)
-    assert [body["state"] for _, body in child.seen] == ["b", "c"]
-    assert restarted.run_due(1102)["status"] == "no_new_files"
-    assert restarted.run_due(4600)["status"] == "started"
-    restarted.active[2].thread.join(30)
-    restarted.run_due(4601)
-    assert [body["state"] for _, body in child.seen] == ["b", "c", "changed b"]
-    assert (outputs / "b.answers.jsonl").is_file()
-    assert all("_matched" not in row for row in settings.schedule_history())
+    assert restarted.run_due(1100)["status"] == "no_new_files"
+    assert [body["state"] for _, body in child.seen] == ["c"]
+    assert not (outputs / "b.answers.jsonl").exists()
 
 
 def test_stalled_response_delivery_is_drained_after_inference(monkeypatch):
@@ -1265,7 +1358,7 @@ def test_stalled_response_delivery_is_drained_after_inference(monkeypatch):
     connection.connect((target.hostname, target.port))
     try:
         connection.sendall(
-            f"POST /v1/systemone HTTP/1.1\r\nHost: 127.0.0.1:{target.port}\r\nContent-Length: 2\r\n\r\n{{}}".encode()
+            f"POST {target.path}/v1/systemone HTTP/1.1\r\nHost: 127.0.0.1:{target.port}\r\nContent-Length: 2\r\n\r\n{{}}".encode()
         )
         assert completed.wait(5)
         assert connection.recv(1)
@@ -1340,16 +1433,17 @@ def test_history_interruption_does_not_replay_settled_skip(client, child, tmp_pa
     protected.write_text("existing answers")
     assert client.post("/api/schedules", json=definition(inputs, outputs)).status_code == 201
     scheduler = client.app.state.schedules
-    write_history, save_settings = settings._write_schedule_history, settings.save
+    write_history, save_settings = storage.write_private, settings.save
     interrupted = history_written = False
 
-    def write(rows):
+    def write(path, text):
         nonlocal interrupted, history_written
-        if failure_stage == "history_write" and not interrupted:
-            interrupted = True
-            raise OSError("history persistence interrupted")
-        write_history(rows)
-        history_written = True
+        if path == settings.schedule_history_path():
+            if failure_stage == "history_write" and not interrupted:
+                interrupted = True
+                raise OSError("history persistence interrupted")
+            history_written = True
+        write_history(path, text)
 
     def save(data):
         nonlocal interrupted
@@ -1363,7 +1457,7 @@ def test_history_interruption_does_not_replay_settled_skip(client, child, tmp_pa
             raise OSError("history persistence interrupted")
         save_settings(data)
 
-    monkeypatch.setattr(settings, "_write_schedule_history", write)
+    monkeypatch.setattr(storage, "write_private", write)
     monkeypatch.setattr(settings, "save", save)
     with pytest.raises(OSError, match="history persistence interrupted"):
         scheduler.run_due(1000)
@@ -1379,3 +1473,164 @@ def test_history_interruption_does_not_replay_settled_skip(client, child, tmp_pa
     assert protected.read_text() == "existing answers"
     assert [body["state"] for _, body in child.seen] == ["c"]
     assert not client.get("/api/schedules").json()["schedules"][0]["paused"]
+
+
+def test_completed_scan_prunes_only_missing_processed_files(tmp_path, monkeypatch):
+    monkeypatch.setenv("BASAL_UI_CONFIG", str(tmp_path / "settings.json"))
+    inputs, outputs = tmp_path / "input", tmp_path / "output"
+    inputs.mkdir()
+    outputs.mkdir()
+    existing = inputs / "kept.jsonl"
+    existing.write_text(item())
+    directory = inputs / "folder"
+    directory.mkdir()
+    outside = tmp_path / "outside.jsonl"
+    outside.write_text(item())
+    scheduler = schedules.Schedules(settings, object(), None)
+    spec = scheduler.create(definition(inputs, outputs, interval={"every_minutes": 1}))
+    settings.update_schedule_state(
+        spec["id"],
+        lambda state: state.update(
+            processed={
+                str(existing.resolve()): [existing.stat().st_size, existing.stat().st_mtime_ns],
+                str(inputs / "deleted.jsonl"): [1, 2],
+                str(directory): [1, 2],
+                str(outside.resolve()): [outside.stat().st_size, outside.stat().st_mtime_ns],
+            }
+        ),
+    )
+    assert scheduler.run_due(1000)["status"] == "no_new_files"
+    assert settings.schedule_state(spec["id"])["processed"] == {
+        str(existing.resolve()): [existing.stat().st_size, existing.stat().st_mtime_ns],
+        str(directory): [1, 2],
+        str(outside.resolve()): [outside.stat().st_size, outside.stat().st_mtime_ns],
+    }
+
+
+def test_processed_signature_survives_input_root_switch(tmp_path, monkeypatch):
+    monkeypatch.setenv("BASAL_UI_CONFIG", str(tmp_path / "settings.json"))
+    input_a, input_b, outputs = tmp_path / "a", tmp_path / "b", tmp_path / "output"
+    input_a.mkdir()
+    input_b.mkdir()
+    outputs.mkdir()
+    source = input_a / "kept.jsonl"
+    source.write_text(item())
+    scheduler = schedules.Schedules(settings, object(), None)
+    spec = scheduler.create(definition(input_a, outputs, interval={"every_minutes": 1}))
+    settings.update_schedule_state(
+        spec["id"],
+        lambda state: state.update(
+            processed={str(source.resolve()): [source.stat().st_size, source.stat().st_mtime_ns]}
+        ),
+    )
+    spec = scheduler.update(spec["id"], {"input_dir": str(input_b)})
+    assert scheduler.run_due(1000)["status"] == "no_new_files"
+    assert str(source.resolve()) in settings.schedule_state(spec["id"])["processed"]
+    scheduler.update(spec["id"], {"input_dir": str(input_a)})
+    assert scheduler.run_due(1060)["status"] == "no_new_files"
+    assert str(source.resolve()) in settings.schedule_state(spec["id"])["processed"]
+
+
+def test_manual_batch_contention_scans_every_due_daily_schedule(client, child, tmp_path, monkeypatch):
+    import threading
+
+    inputs = tmp_path / "input"
+    inputs.mkdir()
+    (inputs / "scheduled.jsonl").write_text(item("scheduled"))
+    manual = tmp_path / "manual.jsonl"
+    manual.write_text(item("manual"))
+    for schedule_id in ("morning", "evening"):
+        output = tmp_path / schedule_id
+        output.mkdir()
+        assert (
+            client.post(
+                "/api/schedules",
+                json=definition(inputs, output, id=schedule_id, interval={"daily_at": "10:00"}),
+            ).status_code
+            == 201
+        )
+
+    started = threading.Event()
+    child.gate.clear()
+    original_wait = child.gate.wait
+
+    def observed_wait(timeout=None):
+        started.set()
+        return original_wait(timeout)
+
+    monkeypatch.setattr(child.gate, "wait", observed_wait)
+    assert client.post("/api/batch", json={"id": "mini", "input": str(manual)}).status_code == 202
+    assert started.wait(10)
+    scheduler = client.app.state.schedules
+    original_ready = scheduler.fleet.ready
+    ready_calls = 0
+
+    def unavailable_on_second_schedule(model_id):
+        nonlocal ready_calls
+        ready_calls += 1
+        if ready_calls == 2:
+            raise KeyError(model_id)
+        return original_ready(model_id)
+
+    monkeypatch.setattr(scheduler.fleet, "ready", unavailable_on_second_schedule)
+    assert scheduler.run_due(datetime(2026, 11, 6, 10, 4))["status"] == "queued"
+    assert ready_calls == 0
+    assert not client.get("/api/schedules/morning/runs").json()["runs"]
+    assert not client.get("/api/schedules/evening/runs").json()["runs"]
+    for schedule_id in ("morning", "evening"):
+        assert settings.schedule_state(schedule_id)["scan"]["items"] == [str(inputs / "scheduled.jsonl")]
+
+    manual_job = scheduler.fleet.jobs.get("batch")
+    child.gate.set()
+    manual_job.thread.join(30)
+    assert not manual_job.thread.is_alive()
+    monkeypatch.setattr(scheduler.fleet, "ready", original_ready)
+    assert scheduler.run_due(datetime(2026, 11, 6, 10, 5))["status"] == "started"
+    scheduler.active[2].thread.join(30)
+    assert scheduler.run_due(datetime(2026, 11, 6, 10, 6))["status"] == "started"
+    scheduler.active[2].thread.join(30)
+    scheduler.run_due(datetime(2026, 11, 6, 10, 7))
+    assert [body["state"] for _, body in child.seen] == ["manual", "scheduled", "scheduled"]
+
+
+def test_start_failure_keeps_failed_outcome_when_pending_queue_is_invalidated(client, tmp_path, monkeypatch):
+    inputs, outputs = tmp_path / "input", tmp_path / "output"
+    inputs.mkdir()
+    outputs.mkdir()
+    (inputs / "a.jsonl").write_text(item())
+    assert client.post("/api/schedules", json=definition(inputs, outputs)).status_code == 201
+    scheduler = client.app.state.schedules
+
+    def fail_after_invalidating_pending(*_args):
+        scheduler.pending.pop("nightly", None)
+        raise RuntimeError({"detail": "injected start failure"})
+
+    monkeypatch.setattr(scheduler, "start_batch", fail_after_invalidating_pending)
+    assert scheduler.run_due(1000)["status"] == "failed"
+    row = client.get("/api/schedules/nightly/runs").json()["runs"][0]
+    assert row["error"] == "injected start failure"
+
+
+def test_third_stat_failure_returns_failed_after_auto_pause(tmp_path, monkeypatch):
+    monkeypatch.setenv("BASAL_UI_CONFIG", str(tmp_path / "settings.json"))
+    inputs, outputs = tmp_path / "input", tmp_path / "output"
+    inputs.mkdir()
+    outputs.mkdir()
+    source = inputs / "a.jsonl"
+    source.write_text(item())
+    scheduler = schedules.Schedules(settings, object(), None)
+    spec = scheduler.create(definition(inputs, outputs))
+    settings.update_schedule_state(spec["id"], lambda state: state.update(failures=2))
+    original_stat = schedules.Path.stat
+
+    def fail_source_stat(path, *args, **kwargs):
+        if path == source:
+            raise OSError("injected third stat failure")
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(schedules.Path, "stat", fail_source_stat)
+    assert scheduler.run_due(1000)["status"] == "failed"
+    assert scheduler.get(spec["id"])["paused"]
+    assert settings.schedule_state(spec["id"])["failures"] == 3
+    row = settings.schedule_runs(spec["id"])["runs"][0]
+    assert row["error"] == "injected third stat failure"

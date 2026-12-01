@@ -5,11 +5,12 @@ import json
 import os
 import threading
 import time
+from contextlib import asynccontextmanager
 
 import pytest
 from fastapi.testclient import TestClient
 
-from basal_ui import engine, settings
+from basal_ui import engine, processes, settings, storage
 from basal_ui.app import create_app
 from basal_ui.fleet import ComparisonRunner, Fleet, Runner
 from basal_ui.gateway import build_app
@@ -99,7 +100,7 @@ def test_attach_decide_accounting_gateway_and_detach(app_client, child, tmp_path
     assert os.stat(secret).st_mode & 0o777 == 0o600
     child.reply["answers"]["q"].update(calibration="validated", calibrated=True, automated={"0.01": True})
     response = client.post("/api/decide", json={**BODY, "model": model_id})
-    assert response.status_code == 200
+    assert response.status_code == 200, response.text
     answer = response.json()["answers"]["q"]
     assert answer["calibrated"] is False and "calibration" not in answer and "automated" not in answer
     assert child.seen[-1][1]["model"] == "provider/model"
@@ -126,7 +127,13 @@ def test_attach_decide_accounting_gateway_and_detach(app_client, child, tmp_path
 def test_consent_and_refusals_precede_upstream(app_client, child):
     client, _ = app_client
     rejected = client.post("/api/decision-servers", json={"name": "X", "url": "https://remote.example"})
-    assert rejected.status_code == 400 and rejected.json()["detail"]["code"] == "CONSENT_REQUIRED"
+    assert rejected.status_code == 400
+    assert rejected.json() == {
+        "detail": {
+            "code": "CONSENT_REQUIRED",
+            "detail": "Consent is required to send requests to remote.example",
+        }
+    }
     server, model = attach(client, child)
     model_id = model["id"]
     for body in [
@@ -264,10 +271,11 @@ def test_slow_comparison_preparation_does_not_block_event_loop(monkeypatch):
     monkeypatch.setattr(runner, "_prepare", blocked)
 
     class Client:
-        async def post(self, *args, **kwargs):
+        @asynccontextmanager
+        async def stream(self, *args, **kwargs):
             import httpx
 
-            return httpx.Response(500)
+            yield httpx.Response(500)
 
     async def run():
         task = asyncio.create_task(runner.adecide(Client(), BODY))
@@ -275,7 +283,23 @@ def test_slow_comparison_preparation_does_not_block_event_loop(monkeypatch):
         release.set()
         assert (await task).status_code == 500
 
-    asyncio.run(run())
+
+def test_oversized_comparison_response_is_a_typed_upstream_error(monkeypatch):
+    import httpx
+
+    runner = ComparisonRunner(
+        {"id": "x", "name": "X", "base_url": "http://unused", "decisions_url": None}, {"id": "m"}, None
+    )
+    monkeypatch.setattr("basal_ui.fleet.COMPARISON_RESPONSE_MAX_BYTES", 1)
+
+    class Client:
+        @asynccontextmanager
+        async def stream(self, *args, **kwargs):
+            yield httpx.Response(200, content=b"too large")
+
+    response = asyncio.run(runner.adecide(Client(), BODY))
+    assert response.status_code == 502 and response.json()["code"] == "UPSTREAM_ERROR"
+    assert response.extensions["basal.inference"] is True
 
 
 def test_recovery_refreshes_capabilities_and_preserves_identity(app_client, child):
@@ -329,23 +353,23 @@ def test_detach_keeps_an_inflight_decision_and_server_provenance(app_client, chi
 
 def test_secret_writes_roll_back_on_settings_failure(tmp_path, monkeypatch):
     monkeypatch.setenv("BASAL_UI_CONFIG", str(tmp_path / "settings.json"))
-    write = settings._write_private
+    write = storage.write_private
 
     def fail_settings(path, text):
         if path == tmp_path / "settings.json":
             raise OSError("simulated settings failure")
         write(path, text)
 
-    monkeypatch.setattr(settings, "_write_private", fail_settings)
+    monkeypatch.setattr(storage, "write_private", fail_settings)
     with pytest.raises(OSError):
         settings.add_decision_server("X", "http://127.0.0.1:8000", False, "secret")
     assert (
         settings.decision_servers() == []
         and json.loads((tmp_path / "settings.decision-secrets.json").read_text()) == {}
     )
-    monkeypatch.setattr(settings, "_write_private", write)
+    monkeypatch.setattr(storage, "write_private", write)
     record = settings.add_decision_server("X", "http://127.0.0.1:8000", False, "secret")
-    monkeypatch.setattr(settings, "_write_private", fail_settings)
+    monkeypatch.setattr(storage, "write_private", fail_settings)
     with pytest.raises(OSError):
         settings.remove_decision_server(record["id"])
     assert settings.decision_servers() == [record] and settings.decision_secret(record["id"]) == "secret"
@@ -356,14 +380,14 @@ def test_timeout_is_recorded_and_does_not_prevent_primary(app_client, child, mon
 
     client, fleet = app_client
     _, model = attach(client, child)
-    post = httpx.post
+    stream = httpx.stream
 
-    def timeout(url, **kwargs):
+    def timeout(method, url, **kwargs):
         if kwargs.get("headers", {}).get("Authorization"):
             raise httpx.ReadTimeout("synthetic timeout")
-        return post(url, **kwargs)
+        return stream(method, url, **kwargs)
 
-    monkeypatch.setattr(httpx, "post", timeout)
+    monkeypatch.setattr(httpx, "stream", timeout)
     assert client.post("/api/decide", json={**BODY, "model": model["id"]}).status_code == 502
     assert client.post("/api/decide", json={**BODY, "model": "basal"}).status_code == 200
     assert fleet.stats.snapshot()["models"][model["id"]]["errors"] == 1
@@ -434,6 +458,47 @@ def test_hosted_image_and_visible_keys_preserved(app_client, child):
     assert len(child.seen) == count
 
 
+@pytest.mark.parametrize(
+    "media",
+    [
+        {"media": [{"type": "image", "data": "aGk="}]},
+        {"images": ["data:image/png;base64,aGk="]},
+    ],
+)
+def test_hosted_comparison_reply_does_not_decode_media(monkeypatch, media):
+    import httpx
+
+    from basal_ui import compat
+
+    runner = ComparisonRunner(
+        {"id": "server", "base_url": "https://example.test", "decisions_url": "https://example.test/v1/decisions"},
+        {"id": "provider/model", "modalities": ["image"]},
+        None,
+    )
+    body = {**BODY, **media}
+    response = httpx.Response(
+        200,
+        json={
+            "model": "provider/model",
+            "answers": [
+                {
+                    "type": "choice",
+                    "name": "q",
+                    "choice": "0",
+                    "confidence": 0.8,
+                    "probabilities": [{"value": "0", "probability": 0.8}, {"value": "1", "probability": 0.2}],
+                }
+            ],
+            "usage": {},
+        },
+    )
+    calls = []
+    monkeypatch.setattr(compat.base64, "b64decode", lambda *args, **kwargs: calls.append((args, kwargs)))
+    result = runner._reply(response, body)
+    assert result.status_code == 200 and result.json()["answers"]["q"]["choice"] == "0"
+    assert calls == []
+
+
 def test_upstream_echo_of_key_is_redacted(app_client, child):
     client, fleet = app_client
     child.models[0]["note"] = "secret-for-test"
@@ -486,7 +551,13 @@ def test_link_local_requires_consent(app_client, monkeypatch):
     )
     body = {"name": "Link local", "url": "http://169.254.1.2:9000"}
     refusal = client.post("/api/decision-servers", json=body)
-    assert refusal.status_code == 400 and refusal.json()["detail"]["code"] == "CONSENT_REQUIRED"
+    assert refusal.status_code == 400
+    assert refusal.json() == {
+        "detail": {
+            "code": "CONSENT_REQUIRED",
+            "detail": "Consent is required to send requests to 169.254.1.2",
+        }
+    }
     response = client.post("/api/decision-servers", json={**body, "consent": True})
     assert response.status_code == 201
     server_id = response.json()["servers"][0]["id"]
@@ -578,6 +649,17 @@ def test_malformed_discovery_recovers_and_health_falls_back(app_client, child):
         )
         assert model["kind"] == "comparison"
 
+    child.models = [{"id": "valid"}, None]
+    with fleet.lock:
+        fleet.decision_servers[server_id]["next_poll"] = 0
+    wait_for(
+        lambda: next(
+            (s for s in client.get("/api/status").json()["decision_servers"] if s["state"] == "unavailable"), None
+        )
+    )
+    retained = fleet.runners[f"comparison:{server_id}/model-403"]
+    assert retained.state == "unavailable" and f"comparison:{server_id}/valid" not in fleet.runners
+
 
 def test_gateway_stats_exclude_attached_and_detached_comparisons(app_client, child):
     client, fleet = app_client
@@ -606,6 +688,8 @@ def test_batch_proxy_refuses_host_and_origin_and_accepts_local_client(app_client
                 url + "/v1/systemone", content=json.dumps(BODY), headers={"Content-Type": "text/plain", **headers}
             )
             assert response.status_code == 403
+        unauthenticated = url.rsplit("/", 1)[0] + "/v1/systemone"
+        assert httpx.post(unauthenticated, json=BODY).status_code == 403
         assert child.seen == []
         assert httpx.post(url + "/v1/systemone", json=BODY).status_code == 200
     assert child.seen[-1][1]["model"] == "provider/model"
@@ -677,7 +761,7 @@ def test_comparison_batch_snapshot_is_removed_on_rejected_start_and_failure(app_
 def test_comparison_batch_snapshot_removed_on_cancel(app_client, child, tmp_path, monkeypatch):
     import threading
 
-    from basal_ui import batch, jobs
+    from basal_ui import batch
 
     client, fleet = app_client
     _, model = attach(client, child)
@@ -693,13 +777,13 @@ def test_comparison_batch_snapshot_removed_on_cancel(app_client, child, tmp_path
         return original(*args, **kwargs)
 
     stopped = threading.Event()
-    terminate = jobs.terminate
+    terminate = processes.terminate
 
     def stop_process(proc):
         terminate(proc)
         stopped.set()
 
-    monkeypatch.setattr(jobs, "terminate", stop_process)
+    monkeypatch.setattr(processes, "terminate", stop_process)
     monkeypatch.setattr(fleet, "start_model_job", capture)
     try:
         assert client.post("/api/batch", json=body).status_code == 202
@@ -1000,3 +1084,26 @@ def test_score_criteria_precedence_and_rounding_are_preserved(app_client, child)
     )
     assert response.status_code == 200 and response.json()["answers"]["q"] == {**answer, "calibrated": False}
     assert child.seen[-1][1]["questions"]["q"] == question
+
+
+def test_comparison_runner_does_not_block_directory_maintenance(tmp_path, monkeypatch):
+    """A Comparison model owns no local process, so models-directory maintenance never waited for it."""
+    monkeypatch.setenv("BASAL_UI_CONFIG", str(tmp_path / "settings.json"))
+    fleet = Fleet(
+        lambda: tmp_path,
+        lambda: "cpu",
+        settings,
+        lambda: HW,
+        stats=Stats(tmp_path / "stats.json"),
+        history=History(tmp_path / "history.jsonl"),
+    )
+    try:
+        fleet.runners["comparison:x/m"] = ComparisonRunner(
+            {"id": "x", "name": "X", "base_url": "http://unused", "decisions_url": None}, {"id": "m"}, None
+        )
+        assert fleet.while_idle(lambda: "changed") == "changed"
+        fleet.runners["basal"] = Runner()
+        with pytest.raises(RuntimeError, match="unload every model"):
+            fleet.while_idle(lambda: "changed")
+    finally:
+        fleet.shutdown()

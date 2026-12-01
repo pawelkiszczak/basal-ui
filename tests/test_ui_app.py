@@ -1,13 +1,16 @@
 import base64
 import contextlib
+import importlib.util
 import json
 import math
 import os
+import signal
 import struct
 import subprocess
 import sys
 import threading
 import time
+import types
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,9 +18,10 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from basal_ui import calibration, catalog, settings
+from basal_ui import calibration, catalog, processes, settings
 from basal_ui.app import create_app
 from basal_ui.catalog import Variant
+from basal_ui.errors import CodedError
 from basal_ui.fleet import Fleet, Runner, rss_by_pgid
 from basal_ui.hardware import Hardware
 from basal_ui.history import History
@@ -42,10 +46,24 @@ def config(tmp_path, monkeypatch):
 def instant_start(monkeypatch):
     """Runner._start reaches ready at once, without a download or a child process."""
 
-    def start(self, assessment, gen, media=False, cache_dir=None, serve=None):
+    def start(
+        self,
+        assessment,
+        gen,
+        media=False,
+        cache_dir=None,
+        serve=None,
+        options=None,
+        model_path=None,
+        local_only=False,
+        temporary=False,
+        extra_args=(),
+        calibration=None,
+        remember=True,
+    ):
         with self.lock:  # remembered before it is reported ready, as Runner._start does
             if gen == self.gen:
-                if not self.temporary:
+                if not temporary and remember:
                     settings.remember_loaded(assessment.variant.id, media)
                 self.state, self.media, self.ready_at = "ready", (["image", "audio"] if media else []), time.time()
                 self.last_used = time.monotonic()
@@ -72,7 +90,7 @@ def make_fleet(tmp_path, hw=HW):
     )
 
 
-def app_for(tmp_path, items, hw=HW, fleet=None):
+def app_for(tmp_path, items, hw=HW, fleet=None, memory_providers=None, allowed_hosts=None, gateway=None):
     fleet = fleet or make_fleet(tmp_path, hw)
     app = create_app(
         catalog_fn=lambda **_: (items, "hub"),
@@ -80,12 +98,64 @@ def app_for(tmp_path, items, hw=HW, fleet=None):
         fleet=fleet,
         stats=fleet.stats,
         history=fleet.history,
+        memory_providers=memory_providers,
+        allowed_hosts=allowed_hosts or ("127.0.0.1", "localhost", "::1"),
+        gateway=gateway,
     )
     return app, fleet
 
 
+def test_coded_error_handler_preserves_params(tmp_path):
+    app, _ = app_for(tmp_path, [])
+
+    def fail():
+        raise CodedError(
+            409, "test_error", "operation refused", params={"message": "operation refused", "item": "model"}
+        )
+
+    app.add_api_route("/_test/coded-error", fail, methods=["GET"])
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        response = client.get("/_test/coded-error")
+
+    assert response.status_code == 409
+    assert response.json() == {
+        "detail": "operation refused",
+        "code": "test_error",
+        "params": {"message": "operation refused", "item": "model"},
+    }
+
+
 def states(client):
     return {m["id"]: m["state"] for m in client.get("/api/status").json()["models"]}
+
+
+def test_create_app_uses_injected_inspector(tmp_path):
+    class FakeInspector:
+        def bind(self, _loop):
+            pass
+
+        def stop(self):
+            pass
+
+        def explainer(self):
+            raise RuntimeError("injected inspector")
+
+    app = create_app(inspector=FakeInspector())
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        response = client.get("/viz/api/info")
+    assert response.status_code == 503
+    assert response.json() == {"error": "injected inspector"}
+
+
+def test_create_app_uses_injected_backends(tmp_path):
+    class FakeBackends:
+        def inventory(self, refresh=False):
+            return {"source": "injected"}
+
+    app = create_app(backends=FakeBackends())
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        response = client.get("/api/backends")
+    assert response.json() == {"source": "injected"}
 
 
 def test_examples_include_a_full_request_of_every_advanced_type(tmp_path):
@@ -188,6 +258,181 @@ def test_model_api_sorting_load_validation_and_decide_requires_a_loaded_model(tm
         assert client.post("/api/decide", json={"model": "mini", "state": "x", "questions": {}}).status_code == 404
 
 
+def test_modes_listing_falls_back_for_invalid_saved_options_but_start_returns_400(tmp_path, monkeypatch):
+    from basal_ui import engine
+
+    lookups = []
+    monkeypatch.setattr(
+        catalog, "is_downloaded", lambda *args, revision=None, **kwargs: (lookups.append(revision), tmp_path)[1]
+    )
+    monkeypatch.setattr(settings, "load_options", lambda model_id: {"unsupported": True, "revision": "bad revision"})
+    monkeypatch.setattr(engine, "feature", lambda name: name != "order_check")
+    app, _ = app_for(tmp_path, [MINI])
+
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        listing = client.get("/api/modes", params={"id": MINI.id})
+        options = client.get("/api/models/options", params={"id": MINI.id})
+        availability = client.get("/api/benchmark/availability", params={"id": MINI.id})
+        start = client.post("/api/benchmark", json={"id": MINI.id, "kind": "modes"})
+        engine_check = client.post("/api/benchmark", json={"id": MINI.id, "kind": "identity", "dtype": "bf16"})
+    assert listing.status_code == 200
+    assert availability.status_code == 200
+    assert start.status_code == 400
+    assert start.json()["detail"] == "unknown load option: unsupported"
+    assert engine_check.status_code == 400
+    assert engine_check.json()["detail"] == "unknown load option: unsupported"
+    assert options.status_code == 200
+    assert lookups == [None, None]
+
+
+def test_modes_apply_active_adapter_overrides_before_validating_saved_options(tmp_path, monkeypatch):
+    monkeypatch.setattr(catalog, "is_downloaded", lambda *args, **kwargs: tmp_path)
+    monkeypatch.setattr(settings, "load_options", lambda _model_id: {"adapter": 3, "mlx_forward": True})
+
+    app, fleet = app_for(tmp_path, [MINI])
+    needed = catalog.assess(MINI, HW).est_memory_bytes
+    active = SimpleNamespace(
+        options={"adapter": None, "mlx_forward": "basal"},
+        loaded_path=str(tmp_path),
+        state="ready",
+        lock=threading.RLock(),
+        est_memory_bytes=needed,
+        status=lambda: {"state": "ready"},
+    )
+    with fleet.lock:
+        fleet.runners[MINI.id] = active
+    started_options = []
+
+    def start(*args):
+        assert fleet.lock._is_owned()
+        started_options.append(args[-1])
+        return {"running": True}
+
+    monkeypatch.setattr(fleet.jobs, "start", start)
+
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        try:
+            assert client.get("/api/modes", params={"id": MINI.id}).status_code == 200
+            response = client.post("/api/benchmark", json={"id": MINI.id, "kind": "modes", "modes": ["eager"]})
+            assert response.status_code == 202
+            assert started_options[0]["adapter"] is None
+            assert started_options[0]["mlx_forward"] == "basal"
+            fleet.release("modes")
+
+            def fail(*args):
+                assert fleet.lock._is_owned()
+                raise RuntimeError("start rejected")
+
+            monkeypatch.setattr(fleet.jobs, "start", fail)
+            refused = client.post("/api/benchmark", json={"id": MINI.id, "kind": "modes", "modes": ["eager"]})
+            assert refused.status_code == 409
+            assert "modes" not in fleet.reserved
+        finally:
+            fleet.release("modes")
+            with fleet.lock:
+                fleet.runners.pop(MINI.id)
+
+
+def test_inspection_rejects_boolean_orders(tmp_path, monkeypatch):
+    monkeypatch.setattr(catalog, "is_downloaded", lambda *args, **kwargs: tmp_path)
+    app, fleet = app_for(tmp_path, [MINI])
+
+    try:
+        with TestClient(app, base_url="http://127.0.0.1") as client:
+            response = client.post("/api/inspect", json={"id": MINI.id, "orders": True})
+        assert response.status_code == 400
+        assert response.json()["detail"] == "orders must be 1, 2 or null (the model's own)"
+    finally:
+        fleet.shutdown()
+
+
+@pytest.mark.parametrize("mode", [[], {}])
+def test_inspection_rejects_non_string_saved_mode(tmp_path, monkeypatch, mode):
+    monkeypatch.setattr(catalog, "is_downloaded", lambda *args, **kwargs: tmp_path)
+    monkeypatch.setattr(settings, "load_options", lambda _model_id: {"mode": mode})
+    app, fleet = app_for(tmp_path, [MINI])
+
+    try:
+        with TestClient(app, base_url="http://127.0.0.1") as client:
+            response = client.post("/api/inspect", json={"id": MINI.id})
+        assert response.status_code == 400
+        assert "load option mode" in response.json()["detail"]
+    finally:
+        fleet.shutdown()
+
+
+def test_calibration_rejects_invalid_tilde_username_as_bad_request(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    expanduser = Path.expanduser
+
+    def expand(path):
+        if str(path).startswith("~unknownuser"):
+            raise RuntimeError("no such user")
+        return expanduser(path)
+
+    monkeypatch.setattr(Path, "expanduser", expand)
+    app, fleet = app_for(tmp_path, [MINI])
+
+    try:
+        with TestClient(app, base_url="http://127.0.0.1") as client:
+            response = client.post("/api/calibrate", json={"id": MINI.id, "input": "~unknownuser/labels.jsonl"})
+        assert response.status_code == 400
+        assert "no such user" in response.json()["detail"]
+    finally:
+        fleet.shutdown()
+
+
+def test_calibration_import_rejects_invalid_tilde_username_as_bad_request(tmp_path, monkeypatch):
+    expanduser = Path.expanduser
+
+    def expand(path):
+        if str(path).startswith("~unknownuser"):
+            raise RuntimeError("no such user")
+        return expanduser(path)
+
+    monkeypatch.setattr(Path, "expanduser", expand)
+    monkeypatch.setattr(catalog, "is_downloaded", lambda *args, **kwargs: tmp_path)
+    app, fleet = app_for(tmp_path, [MINI])
+
+    try:
+        with TestClient(app, base_url="http://127.0.0.1") as client:
+            response = client.post(
+                "/api/calibrations/import", json={"id": MINI.id, "path": "~unknownuser/calibration.json"}
+            )
+        assert response.status_code == 400
+        assert response.json()["detail"] == "no such user"
+    finally:
+        fleet.shutdown()
+
+
+def test_batch_rejects_invalid_tilde_input_and_non_string_output(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    expanduser = Path.expanduser
+
+    def expand(path):
+        if str(path).startswith("~unknownuser"):
+            raise RuntimeError("no such user")
+        return expanduser(path)
+
+    monkeypatch.setattr(Path, "expanduser", expand)
+    app, fleet = app_for(tmp_path, [MINI])
+    source = tmp_path / "batch.jsonl"
+    source.write_text('{"state":"x","questions":{}}\n')
+
+    try:
+        with TestClient(app, base_url="http://127.0.0.1") as client:
+            invalid_input = client.post("/api/batch", json={"id": MINI.id, "input": "~unknownuser/data.jsonl"})
+            invalid_output = client.post("/api/batch", json={"id": MINI.id, "input": str(source), "output": 42})
+        assert invalid_input.status_code == 400
+        assert "no such user" in invalid_input.json()["detail"]
+        assert invalid_output.status_code == 400
+        assert invalid_output.json()["detail"] == "output must be a string"
+    finally:
+        fleet.shutdown()
+
+
 def test_model_api_includes_reason_and_suggestion_codes(tmp_path):
     fp8 = Variant("fp8", "Remek/basal-2.0-4.5B-FP8", "basal-2.0", "4.5B", "FP8", "FP8", None, 100, False)
     app, _ = app_for(tmp_path, [MINI, fp8])
@@ -201,6 +446,25 @@ def test_model_api_includes_reason_and_suggestion_codes(tmp_path):
     )
     for card in payload["suggestions"]:
         assert card["why"] == catalog.ASSESSMENT_TEMPLATES[card["why_code"]].format(**card["why_params"])
+
+
+def test_model_api_separates_format_compatibility_from_missing_backend(tmp_path):
+    gguf = Variant(
+        "gguf",
+        "Remek/basal-2.0-mini-GGUF",
+        "basal-2.0",
+        "mini",
+        "GGUF",
+        "GGUF Q4_K_M",
+        "model-Q4_K_M.gguf",
+        100,
+        False,
+    )
+    app, _ = app_for(tmp_path, [gguf], hw=Hardware("cpu", "cpu", 1024**4, None, None, frozenset()))
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        model = client.get("/api/models").json()["models"][0]
+    assert model["model_compatible"] is True
+    assert model["runnable"] is False and "basal[gguf]" in model["reason"]
 
 
 def test_model_api_filters_installed_backends_and_rejects_unknown_choices(tmp_path):
@@ -326,6 +590,32 @@ def test_directory_change_rejected_while_a_model_is_loaded(tmp_path, instant_sta
     assert response.json()["detail"] == "unload every model before changing the models directory"
 
 
+def test_while_idle_refuses_loaded_runner_without_waiting_for_download_lock(tmp_path):
+    fleet = make_fleet(tmp_path)
+    fleet.runners["model"] = object()
+    completed = threading.Event()
+    errors = []
+
+    def change_directory():
+        try:
+            fleet.while_idle(lambda: None)
+        except RuntimeError as exc:
+            errors.append(str(exc))
+        finally:
+            completed.set()
+
+    fleet.downloads.lock.acquire()
+    thread = threading.Thread(target=change_directory)
+    thread.start()
+    try:
+        assert completed.wait(1)
+    finally:
+        fleet.downloads.lock.release()
+    thread.join(timeout=1)
+    assert not thread.is_alive()
+    assert errors == ["unload every model before changing the models directory"]
+
+
 def test_delete_rejects_loaded_and_unknown_models(tmp_path, instant_start):
     app, _ = app_for(tmp_path, [MINI])
     with TestClient(app, base_url="http://127.0.0.1") as client:
@@ -379,16 +669,14 @@ def test_download_runs_without_a_model_and_reports_progress_then_errors(tmp_path
     monkeypatch.setattr(catalog, "is_downloaded", lambda variant, cache_dir, revision=None: on_disk.get(variant.repo))
     release, outcome = threading.Event(), {}
 
-    def run(self, record, variant, cache_dir):
-        record["bar"].done = 40
+    def download(variant, cache_dir, tqdm_class, revision=None):
+        tqdm_class.done = 40
         release.wait()
         if outcome.get("error"):
-            record["error"] = RuntimeError(outcome["error"])
-        else:
-            record["path"] = str(tmp_path)
-        record["ended"] = time.monotonic()
+            raise RuntimeError(outcome["error"])
+        return str(tmp_path)
 
-    monkeypatch.setattr("basal_ui.fleet.Downloads._run", run)
+    monkeypatch.setattr(catalog, "download", download)
     app, _ = app_for(tmp_path, [MINI])
     with TestClient(app, base_url="http://127.0.0.1") as client:
         assert client.post("/api/download", json={"id": "missing"}).status_code == 400
@@ -397,6 +685,7 @@ def test_download_runs_without_a_model_and_reports_progress_then_errors(tmp_path
         assert status.json()["models"] == []
         wait_for(lambda: client.get("/api/status").json()["downloads"][MINI.repo]["done_bytes"] == 40)
         assert client.get("/api/status").json()["downloads"][MINI.repo] == {
+            "id": MINI.id,
             "done_bytes": 40,
             "total_bytes": 100,
             "error": None,
@@ -412,6 +701,425 @@ def test_download_runs_without_a_model_and_reports_progress_then_errors(tmp_path
         client.post("/api/download", json={"id": "mini"})
         wait_for(lambda: (client.get("/api/status").json()["downloads"].get(MINI.repo) or {}).get("error"))
         assert client.get("/api/status").json()["downloads"][MINI.repo]["error"] == "disk full"
+
+
+def _screenshot_script(monkeypatch):
+    playwright = types.ModuleType("playwright")
+    playwright.__path__ = []
+    sync_api = types.ModuleType("playwright.sync_api")
+    sync_api.sync_playwright = lambda: None
+    monkeypatch.setitem(sys.modules, "playwright", playwright)
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", sync_api)
+    script_path = Path(__file__).parents[1] / "scripts" / "screenshots.py"
+    spec = importlib.util.spec_from_file_location("screenshots", script_path)
+    script = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script)
+    return script
+
+
+def test_screenshot_main_reaches_capture_with_child_settings(tmp_path, monkeypatch):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    script = _screenshot_script(monkeypatch)
+    state = {
+        "settings_reads": 0,
+        "settings_seen": [],
+        "events": [],
+        "loaded": [],
+        "serve": {},
+        "restarts": 0,
+        "captured": [],
+    }
+    default_models_dir = str((tmp_path / "default-models").resolve())
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def respond(self, value):
+            body = json.dumps(value).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def body(self):
+            return json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+
+        def do_GET(self):
+            if self.path == "/api/status":
+                state["events"].append("status")
+                self.respond({"models": [{"id": model, "state": "ready"} for model in state["loaded"]]})
+            elif self.path == "/api/settings":
+                state["settings_reads"] += 1
+                saved = json.loads(state["settings_path"].read_text())
+                actual = str(Path(saved["models_dir"]).resolve())
+                state.setdefault("expected_marker", actual)
+                marker = str(tmp_path / "another-server") if state["settings_reads"] == 1 else actual
+                state["settings_seen"].append(marker)
+                state["events"].append(("settings", marker))
+                self.respond({"models_dir": marker, "default_models_dir": default_models_dir})
+            elif self.path == "/api/models":
+                self.respond(
+                    {
+                        "models": [
+                            {"id": script.MODEL, "downloaded": True, "runnable": True, "weights_bytes": 100},
+                            {"id": "fake-second", "downloaded": True, "runnable": True, "weights_bytes": 10},
+                        ]
+                    }
+                )
+            else:
+                self.send_error(404)
+
+        def do_PUT(self):
+            body = self.body()
+            if self.path == "/api/settings":
+                saved = json.loads(state["settings_path"].read_text())
+                saved.update(body)
+                state["settings_path"].write_text(json.dumps(saved))
+                state["events"].append(("settings-update", body))
+                self.respond({"models_dir": str(Path(saved["models_dir"]).resolve())})
+            elif self.path == "/api/serve":
+                state["serve"] = body
+                state["events"].append(("serve-update", body))
+                self.respond({"settings": body})
+            else:
+                self.send_error(404)
+
+        def do_POST(self):
+            body = self.body() if int(self.headers.get("Content-Length", "0")) else {}
+            if self.path == "/api/serve/restart":
+                state["restarts"] += 1
+                self.respond({"running": True, "port": state["serve"]["port"]})
+            elif self.path == "/api/load":
+                state["loaded"].append(body["id"])
+                self.respond({})
+            elif self.path == "/api/unload":
+                state["loaded"].clear()
+                self.respond({})
+            else:
+                self.send_error(404)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+    gateway_port = script.free_port()
+    ports = iter([server.server_port, gateway_port])
+    monkeypatch.setattr(script, "free_port", lambda: next(ports))
+    process = SimpleNamespace(pid=987654321, poll=lambda: None, returncode=None, wait=lambda timeout=None: None)
+
+    real_popen = script.subprocess.Popen
+
+    def popen(args, **kwargs):
+        if args[1:3] != ["-m", "basal_ui"]:
+            return real_popen(args, **kwargs)
+        state["settings_path"] = Path(kwargs["env"]["BASAL_UI_CONFIG"])
+        state["initial_settings"] = json.loads(state["settings_path"].read_text())
+        return process
+
+    monkeypatch.setattr(script.subprocess, "Popen", popen)
+    monkeypatch.setattr(script, "terminate", lambda proc: state.setdefault("terminated", []).append(proc.pid))
+    monkeypatch.setattr(script, "time", SimpleNamespace(monotonic=time.monotonic, sleep=lambda _delay: None))
+    monkeypatch.setattr(script.shutil, "which", lambda _name: "/bin/true")
+    monkeypatch.setattr(script, "screenshots", lambda _browser, model: state["captured"].append(model))
+    monkeypatch.setattr(script, "tour", lambda _browser, directory: Path(directory) / "tour.webm")
+    monkeypatch.setattr(script, "gif", lambda _webm: None)
+
+    class Browser:
+        def close(self):
+            pass
+
+    class Playwright:
+        def __enter__(self):
+            return SimpleNamespace(chromium=SimpleNamespace(launch=Browser))
+
+        def __exit__(self, *_args):
+            pass
+
+    monkeypatch.setattr(script, "sync_playwright", Playwright)
+    try:
+        script.main()
+    finally:
+        server.shutdown()
+        server.server_close()
+        server_thread.join(timeout=3)
+
+    assert set(state["initial_settings"]) == {"models_dir"}
+    assert Path(state["initial_settings"]["models_dir"]).resolve() == Path(state["expected_marker"])
+    assert state["settings_seen"] == [str(tmp_path / "another-server"), state["expected_marker"]]
+    assert state["settings_seen"][0] != state["settings_seen"][1]
+    assert state["serve"] == {"enabled": True, "port": gateway_port, "require_key": True}
+    assert state["restarts"] == 1
+    assert state["captured"] == ["fake-second"]
+    assert state["events"].index(("serve-update", state["serve"])) > state["events"].index(
+        ("settings", state["expected_marker"])
+    )
+
+
+def test_screenshot_start_timeout_cleans_process_groups(tmp_path, monkeypatch):
+    if os.name != "posix":
+        pytest.skip("process-group lifecycle is POSIX-specific")
+
+    script = _screenshot_script(monkeypatch)
+    process = SimpleNamespace(pid=1234, poll=lambda: None, returncode=None, wait=lambda timeout=None: None)
+    monkeypatch.setattr(script.subprocess, "Popen", lambda *_args, **_kwargs: process)
+    monkeypatch.setattr(script.subprocess, "run", lambda *_args, **_kwargs: SimpleNamespace(stdout=""))
+    monotonic = iter([0.0, 61.0])
+    monkeypatch.setattr(script, "time", SimpleNamespace(monotonic=lambda: next(monotonic, 62.0), sleep=lambda _: None))
+    terminated = []
+    monkeypatch.setattr(script, "terminate", lambda proc: terminated.append(proc))
+    with pytest.raises(SystemExit, match="did not answer /api/status"):
+        script.start(tmp_path)
+    assert terminated == [process]
+
+    script.stop(process)
+    assert terminated == [process, process]
+
+
+def test_screenshot_stop_kills_descendant_process_groups(monkeypatch):
+    if os.name != "posix":
+        pytest.skip("process-group lifecycle is POSIX-specific")
+
+    import select
+
+    script = _screenshot_script(monkeypatch)
+    child = (
+        "import os,signal; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "print(os.getpid(), flush=True); signal.pause()"
+    )
+    parent = (
+        "import subprocess,sys,time; "
+        f"subprocess.Popen([sys.executable, '-c', {child!r}], start_new_session=True); "
+        "time.sleep(60)"
+    )
+    with subprocess.Popen(
+        [sys.executable, "-c", parent],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        start_new_session=True,
+    ) as process:
+        child_pid = None
+        try:
+            ready, _, _ = select.select([process.stdout], [], [], 5)
+            assert ready, "descendant did not report its PID within 5 seconds"
+            child_pid = int(process.stdout.readline())
+            script.stop(process)
+            assert not processes.group_alive(child_pid)
+        finally:
+            groups = set()
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                groups.update(script._descendant_groups(process.pid))
+            if child_pid is not None:
+                groups.add(child_pid)
+            for group in groups:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(group, signal.SIGKILL)
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=3)
+
+
+def test_status_handles_failed_download_without_completion_timestamp(tmp_path):
+    app, fleet = app_for(tmp_path, [MINI])
+    release = threading.Event()
+    worker = threading.Thread(target=release.wait, daemon=True)
+    worker.start()
+    fleet.downloads.records[MINI.repo] = {
+        "thread": worker,
+        "bar": SimpleNamespace(done=0),
+        "total": 0,
+        "error": RuntimeError("disk full"),
+        "ended": None,
+        "id": MINI.id,
+    }
+    try:
+        with TestClient(app, base_url="http://127.0.0.1") as client:
+            response = client.get("/api/status")
+            assert response.status_code == 200
+            assert response.json()["downloads"][MINI.repo]["error"] == "disk full"
+    finally:
+        release.set()
+        worker.join()
+
+
+def test_stale_runner_start_does_not_begin_download(tmp_path, monkeypatch):
+    runner = Runner(models_dir_fn=lambda: tmp_path)
+    assessment = catalog.assess(MINI, HW)
+    lookups = []
+    monkeypatch.setattr(catalog, "is_downloaded", lambda *args, **kwargs: lookups.append(args))
+    runner.gen = 1
+    runner._start(assessment, 0, cache_dir=tmp_path)
+    assert not lookups
+    runner.unload()
+
+
+def test_unloading_during_cache_lookup_prevents_download(tmp_path, monkeypatch):
+    runner = Runner(models_dir_fn=lambda: tmp_path)
+    assessment = catalog.assess(MINI, HW)
+    lookup_entered, release_lookup = threading.Event(), threading.Event()
+    downloads, probes, errors, start_threads = [], [], [], []
+
+    def lookup(*args, **kwargs):
+        lookup_entered.set()
+        assert release_lookup.wait(5)
+        return None
+
+    monkeypatch.setattr(catalog, "is_downloaded", lookup)
+    monkeypatch.setattr(runner, "_download", lambda *args: downloads.append(args) or tmp_path)
+    monkeypatch.setattr("basal_ui.fleet.httpx.get", lambda url, **kwargs: probes.append(url))
+    runner.event = lambda level, message: errors.append(message) if level == "error" else None
+    original_start = runner._start
+
+    def tracked_start(*args):
+        start_threads.append(threading.current_thread())
+        original_start(*args)
+
+    monkeypatch.setattr(runner, "_start", tracked_start)
+    try:
+        runner.load(assessment)
+        assert lookup_entered.wait(2)
+        runner.unload()
+    finally:
+        release_lookup.set()
+        if start_threads:
+            start_threads[0].join(2)
+    assert start_threads and not start_threads[0].is_alive()
+    assert downloads == [] and probes == [] and errors == []
+    assert runner.state == "idle" and runner.error is None
+
+
+def test_unloading_during_child_poll_stops_stale_start(tmp_path, monkeypatch):
+    import io
+
+    runner = Runner(models_dir_fn=lambda: tmp_path)
+    assessment = catalog.assess(MINI, HW)
+    health_entered, release_health = threading.Event(), threading.Event()
+    urls, models_calls, errors, start_threads = [], [], [], []
+
+    class Process:
+        stdout = io.StringIO("")
+        pid = 4321
+        returncode = None
+
+        def poll(self):
+            return None
+
+    proc = Process()
+    monkeypatch.setattr(catalog, "is_downloaded", lambda *args, **kwargs: tmp_path)
+    monkeypatch.setattr(runner, "_build_command", lambda *args: ["fake-basal-serve"])
+    monkeypatch.setattr("basal_ui.fleet.subprocess.Popen", lambda *args, **kwargs: proc)
+    monkeypatch.setattr(runner, "_terminate", lambda process: None)
+
+    def health_get(url, **kwargs):
+        urls.append(url)
+        health_entered.set()
+        assert release_health.wait(5)
+        return SimpleNamespace(status_code=200)
+
+    monkeypatch.setattr("basal_ui.fleet.httpx.get", health_get)
+
+    def models_entry(media, base_url):
+        models_calls.append(base_url)
+        return {"id": MINI.id, "context": {}, "certified": []}, []
+
+    monkeypatch.setattr(runner, "_models_entry", models_entry)
+    runner.event = lambda level, message: errors.append(message) if level == "error" else None
+    original_start = runner._start
+
+    def tracked_start(*args):
+        start_threads.append(threading.current_thread())
+        original_start(*args)
+
+    monkeypatch.setattr(runner, "_start", tracked_start)
+    try:
+        runner.load(assessment, model_path=tmp_path)
+        assert health_entered.wait(2)
+        old_url = runner.base_url
+        runner.unload()
+        assert runner.base_url is None
+    finally:
+        release_health.set()
+        if start_threads:
+            start_threads[0].join(2)
+    assert start_threads and not start_threads[0].is_alive()
+    assert urls == [old_url + "/health"] and models_calls == []
+    assert errors == [] and runner.error is None and runner.state == "idle"
+
+
+def test_shutdown_refuses_new_background_jobs(tmp_path):
+    fleet = make_fleet(tmp_path, HW)
+    fleet.shutdown()
+    with pytest.raises(RuntimeError, match="shutting down"):
+        fleet.jobs.start("after-shutdown", None, "test", lambda job: None)
+
+
+def test_restart_refuses_replacement_that_exceeds_lowered_budget(tmp_path, monkeypatch):
+    monkeypatch.setattr(Runner, "_start", lambda *args: None)
+    fleet = make_fleet(tmp_path, Hardware("cpu", "cpu", 16 * 1024**3, None, None, frozenset()))
+
+    def assessment(model_id, memory):
+        variant = Variant(model_id, f"repo/{model_id}", "basal-2.0", "mini", "bf16", "bf16", None, 100, False)
+        return SimpleNamespace(variant=variant, mode="eager", est_memory_bytes=memory)
+
+    try:
+        fleet.load(assessment("a", 4 * 1024**3))
+        fleet.runners["a"].state = "ready"
+        settings.update_memory({"budget_bytes": 9 * 1024**3, "reserve_bytes": 0})
+        with pytest.raises(RuntimeError, match="over memory budget"):
+            fleet.restart(assessment("a", 10 * 1024**3))
+        assert fleet.runners["a"].state == "ready"
+    finally:
+        fleet.shutdown()
+
+
+def test_restart_holds_replacement_budget_while_old_runner_retires(tmp_path, monkeypatch):
+    monkeypatch.setattr(Runner, "_start", lambda *args: None)
+    fleet = make_fleet(tmp_path, Hardware("cpu", "cpu", 16 * 1024**3, None, None, frozenset()))
+    entered, release = threading.Event(), threading.Event()
+    errors = []
+    memory = settings.memory_settings()
+
+    def assessment(model_id, gib):
+        variant = Variant(model_id, f"repo/{model_id}", "basal-2.0", "mini", "bf16", "bf16", None, 100, False)
+        return SimpleNamespace(variant=variant, mode="eager", est_memory_bytes=gib * 1024**3)
+
+    def block_termination(proc):
+        if proc is not None:
+            entered.set()
+            assert release.wait(5)
+
+    def restart():
+        try:
+            fleet.restart(assessment("old", 8))
+        except Exception as exc:
+            errors.append(exc)
+
+    monkeypatch.setattr(Runner, "_terminate", staticmethod(block_termination))
+    worker = None
+    try:
+        settings.update_memory({"budget_bytes": 10 * 1024**3, "reserve_bytes": 0})
+        fleet.load(assessment("old", 4))
+        fleet.runners["old"].state = "ready"
+        fleet.runners["old"].process = SimpleNamespace(pid=1234, poll=lambda: None)
+        worker = threading.Thread(target=restart)
+        worker.start()
+        assert entered.wait(2)
+        assert fleet._memory()["committed_bytes"] == 8 * 1024**3
+        with pytest.raises(RuntimeError, match="over memory budget"):
+            fleet.load(assessment("other", 5))
+        release.set()
+        worker.join(2)
+        assert not worker.is_alive()
+        assert errors == []
+        assert fleet._memory()["committed_bytes"] == 8 * 1024**3
+    finally:
+        release.set()
+        if worker is not None:
+            worker.join(2)
+        fleet.shutdown()
+        settings.update_memory(memory)
 
 
 def test_startup_timeout_kills_child_process_group(tmp_path, monkeypatch):
@@ -469,7 +1177,7 @@ while runner.status()['state'] != 'error' and time.monotonic() < deadline:
     time.sleep(0.01)
 print(json.dumps({{'status': runner.status(), 'log': runner.log.text()}}))
 """
-    result = subprocess.run([sys.executable, "-c", launcher], capture_output=True, text=True, timeout=10, check=True)
+    result = subprocess.run([sys.executable, "-c", launcher], capture_output=True, text=True, timeout=30, check=True)
     data = json.loads(result.stdout)
     assert data["status"]["state"] == "error"
     assert "OSError: [Errno 9] Bad file descriptor" in data["status"]["error"]
@@ -513,7 +1221,7 @@ def test_runner_exit_waits_for_log_reader(tmp_path, monkeypatch, later_exit):
             "basal_ui.fleet.httpx.get",
             lambda *args, **kwargs: httpx.Response(200, json={"status": "ok"}, request=httpx.Request("GET", args[0])),
         )
-        monkeypatch.setattr(runner, "_models_entry", lambda media: (None, []))
+        monkeypatch.setattr(runner, "_models_entry", lambda media, base_url=None: (None, []))
     try:
         runner.load(assessment)
         assert entered.wait(2)
@@ -597,7 +1305,12 @@ HTTPServer(('127.0.0.1', int(__import__('sys').argv[1])), Handler).serve_forever
     monkeypatch.setattr(
         Runner,
         "_build_command",
-        lambda self, v, path, assessment, media, port, serve, calibration: [sys.executable, "-c", code, str(port)],
+        lambda self, v, path, assessment, media, port, serve, calibration, *args: [
+            sys.executable,
+            "-c",
+            code,
+            str(port),
+        ],
     )
     with TestClient(app, base_url="http://127.0.0.1") as client:
         assert client.post("/api/load", json={"id": MINI.id}).status_code == 202
@@ -659,7 +1372,11 @@ def test_runner_restart_required_tracks_only_child_settings():
 
 
 def test_api_serve_routes_validate_settings_and_hide_secrets(tmp_path, monkeypatch):
-    app, _ = app_for(tmp_path, [])
+    from basal_ui.gateway import Gateway
+
+    fleet = make_fleet(tmp_path)
+    gateway = Gateway(fleet, settings, fleet.stats)
+    app, _ = app_for(tmp_path, [], fleet=fleet, gateway=gateway)
     with TestClient(app, base_url="http://127.0.0.1") as client:
         response = client.get("/api/serve")
         assert response.status_code == 200
@@ -690,7 +1407,7 @@ def test_api_serve_routes_validate_settings_and_hide_secrets(tmp_path, monkeypat
         assert listing["keys"][0]["name"] == "desk"
         assert "sha256" not in str(listing) and secret not in str(listing)
         assert client.delete("/api/serve/keys/missing").status_code == 404
-        key_file = settings.keys_file("a" * 64)
+        key_file = settings.keys_file("a" * 64, owner=gateway.key_file_owner)
         api_keys = __import__("json").loads(key_file.read_text())["keys"]
         assert {entry["name"] for entry in api_keys} == {"desk", "basal-ui"}
         assert key_file.stat().st_mode & 0o777 == 0o600
@@ -698,6 +1415,21 @@ def test_api_serve_routes_validate_settings_and_hide_secrets(tmp_path, monkeypat
         revoked = __import__("json").loads(key_file.read_text())["keys"]
         assert [entry["name"] for entry in revoked] == ["basal-ui"]
     assert not key_file.exists()  # basal-ui removes its own key file when it exits
+
+
+def test_key_routes_work_with_an_injected_gateway_without_owner_attribute(tmp_path):
+    class GatewayStub:
+        def start(self):
+            return None
+
+        def stop(self):
+            return True
+
+    app, _ = app_for(tmp_path, [], gateway=GatewayStub())
+    with TestClient(app, base_url="http://127.0.0.1", raise_server_exceptions=False) as client:
+        created = client.post("/api/serve/keys", json={"name": "desk"})
+        assert created.status_code == 201
+        assert client.delete("/api/serve/keys/desk").status_code == 200
 
 
 def test_restart_requires_a_loaded_model_and_keeps_media(tmp_path, monkeypatch):
@@ -784,9 +1516,10 @@ def test_stale_overlapping_start_does_not_replace_last_ready_model(tmp_path, mon
     monkeypatch.setattr(runner, "_build_command", lambda *args: ["fake"])
 
     class Process:
-        stdout = io.StringIO("")
-        returncode = 0
-        pid = 0
+        def __init__(self):
+            self.stdout = io.StringIO("")
+            self.returncode = 0
+            self.pid = 0
 
         def poll(self):
             return None
@@ -1012,6 +1745,37 @@ def test_benchmark_decisions_leave_statistics_and_history_untouched(tmp_path, mo
     assert fleet.stats.traffic_snapshot(15)["requests"] == 1
 
 
+def test_status_skips_runner_detached_during_rss_snapshot(tmp_path, instant_start, monkeypatch):
+    fleet = make_fleet(tmp_path)
+    fleet.load(SimpleNamespace(variant=MINI, mode="eager", est_memory_bytes=None))
+    wait_for(lambda: fleet.loaded_ids() == ["mini"])
+    runner = fleet.runners["mini"]
+    runner.process = SimpleNamespace(pid=1, poll=lambda: None)
+    entered, release = threading.Event(), threading.Event()
+    result = {}
+
+    def blocked_rss():
+        entered.set()
+        assert release.wait(5)
+        return {}
+
+    monkeypatch.setattr(fleet, "_rss", blocked_rss)
+    thread = threading.Thread(target=lambda: result.update(fleet.status()))
+    thread.start()
+    try:
+        assert entered.wait(5)
+        with fleet.lock:
+            detached, _ = fleet._detach_runner("mini")
+            fleet.retiring.pop(detached, None)
+        release.set()
+        thread.join(5)
+        assert not thread.is_alive()
+        assert result["models"] == []
+    finally:
+        release.set()
+        thread.join(5)
+
+
 def test_status_lists_the_requests_being_answered_per_model_until_each_returns_or_fails(
     tmp_path, monkeypatch, instant_start
 ):
@@ -1080,8 +1844,15 @@ def test_logs_route_lists_sources_and_reads_incrementally(tmp_path, instant_star
 def test_mutation_origin_requires_matching_scheme_host_and_port(tmp_path):
     app, _ = app_for(tmp_path, [])
     with TestClient(app, base_url="http://127.0.0.1") as client:
-        accepted = client.post("/api/download", json={"id": "missing"}, headers={"Origin": "http://localhost"})
-        assert accepted.status_code == 400
+        assert client.post("/api/download", json={"id": "missing"}).status_code == 400
+        assert (
+            client.post("/api/download", json={"id": "missing"}, headers={"Origin": "http://localhost"}).status_code
+            == 400
+        )
+        assert (
+            client.post("/api/download", json={"id": "missing"}, headers={"Origin": "http://localhost:80"}).status_code
+            == 400
+        )
         assert (
             client.post(
                 "/api/download", json={"id": "missing"}, headers={"Origin": "http://localhost:12345"}
@@ -1089,9 +1860,82 @@ def test_mutation_origin_requires_matching_scheme_host_and_port(tmp_path):
             == 403
         )
         assert (
+            client.post("/api/download", json={"id": "missing"}, headers={"Origin": "http://localhost:0"}).status_code
+            == 403
+        )
+        assert (
             client.post("/api/download", json={"id": "missing"}, headers={"Origin": "https://localhost"}).status_code
             == 403
         )
+    with TestClient(app, base_url="https://127.0.0.1") as client:
+        for origin in ("https://localhost", "https://localhost:443"):
+            assert client.post("/api/download", json={"id": "missing"}, headers={"Origin": origin}).status_code == 400
+
+
+@pytest.mark.parametrize("origin", ["http://localhost:", "http://[::1]:"])
+def test_mutation_origin_rejects_empty_port(tmp_path, origin):
+    app, _ = app_for(tmp_path, [])
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        response = client.post("/api/download", json={"id": "missing"}, headers={"Origin": origin})
+    assert response.status_code == 403
+
+
+@pytest.mark.parametrize("origin", ["http://localhost?", "http://localhost#"])
+def test_mutation_origin_rejects_empty_query_and_fragment(tmp_path, origin):
+    app, _ = app_for(tmp_path, [])
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        response = client.post("/api/download", json={"id": "missing"}, headers={"Origin": origin})
+    assert response.status_code == 403
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        [("Origin", "http://evil.example"), ("Origin", "http://localhost")],
+        [("Origin", "http://localhost"), ("Origin", "http://evil.example")],
+        [("Origin", "")],
+        [("Origin", " ")],
+    ],
+)
+def test_mutation_origin_rejects_duplicate_and_empty_headers(tmp_path, headers):
+    app, _ = app_for(tmp_path, [])
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        response = client.post("/api/download", json={"id": "missing"}, headers=headers)
+    assert response.status_code == 403
+
+
+@pytest.mark.parametrize("allowed_hosts", [("::1",), ("*",)])
+def test_ipv6_loopback_host_is_allowed_explicitly_and_by_wildcard(tmp_path, allowed_hosts):
+    app, _ = app_for(tmp_path, [], allowed_hosts=allowed_hosts)
+    with TestClient(app, base_url="http://[::1]:7860") as client:
+        assert client.get("/api/status").status_code == 200
+        assert client.post("/api/unload", headers={"Origin": "http://[::1]:7860"}).status_code == 200
+
+
+def test_noncanonical_ipv6_allowlist_matches_canonical_host_and_origin(tmp_path):
+    app, _ = app_for(tmp_path, [], allowed_hosts=("2001:0db8::1",))
+    with TestClient(app, base_url="http://[2001:db8::1]:7860") as client:
+        assert client.get("/api/status").status_code == 200
+        assert client.post("/api/unload", headers={"Origin": "http://[2001:db8::1]:7860"}).status_code == 200
+
+
+def test_wildcard_hosts_keep_same_origin_csrf_protection(tmp_path):
+    app, _ = app_for(tmp_path, [], allowed_hosts=["*"])
+    with TestClient(app, base_url="http://192.0.2.10:7860") as client:
+        rejected = client.post("/api/unload", headers={"Origin": "http://evil.example:7860"})
+        assert rejected.status_code == 403
+        accepted = client.post("/api/unload", headers={"Origin": "http://192.0.2.10:7860"})
+        assert accepted.status_code == 200
+
+
+def test_host_validation_precedes_engine_installation_guard(tmp_path, monkeypatch):
+    app, _ = app_for(tmp_path, [])
+    monkeypatch.setattr(app.state.addons, "busy", lambda: True)
+    with TestClient(app, base_url="http://127.0.0.1:7860") as client:
+        refused = client.post("/api/load", json={"id": "missing"}, headers={"Host": "evil.example"})
+        assert refused.status_code == 400
+        busy = client.post("/api/load", json={"id": "missing"})
+        assert busy.status_code == 409
 
 
 def test_shutdown_waits_for_gateway_drain_before_shared_state_teardown(tmp_path, monkeypatch):
@@ -1248,7 +2092,7 @@ def test_revision_reaches_cached_check_and_download_but_not_child_flags(tmp_path
     assessment = catalog.assess(MINI, HW)
     runner.options = {"revision": "refs/pr/5"}
     runner._build_command = lambda *args: ["fake"]
-    runner._models_entry = lambda media: (None, [])
+    runner._models_entry = lambda media, base_url=None: (None, [])
     monkeypatch.setattr(
         "basal_ui.fleet.subprocess.Popen",
         lambda *args, **kwargs: SimpleNamespace(
@@ -1287,7 +2131,7 @@ def test_loaded_model_metadata_preserves_child_values_and_fills_missing_values(t
         runner.options = {"context_overflow": "refuse", "truncate_head": 0.2}
     if case == "override":
         runner.extra_args = ("--context-overflow", "truncate", "--truncate-head", "0.8")
-    runner._models_entry = lambda media: (entry, [])
+    runner._models_entry = lambda media, base_url=None: (entry, [])
     runner._start(catalog.assess(MINI, HW), runner.gen, cache_dir=tmp_path, serve=settings.serve_settings())
     fleet = make_fleet(tmp_path)
     fleet.runners[MINI.id] = runner
@@ -1838,11 +2682,15 @@ def test_attach_route_downloads_attaches_and_lists_the_local_variant(tmp_path, m
 
     models = tmp_path / "models"
     settings.set_models_dir(str(models))
-    snapshot = tmp_path / catalog.ATTACH_REVISION
-    snapshot.mkdir()
+    snapshot = models / "models--Qwen--Qwen3-4B" / "snapshots" / catalog.ATTACH_REVISION
+    snapshot.mkdir(parents=True)
     (snapshot / "config.json").write_text('{"num_parameters": 4000000000}')
-    target_weights = snapshot / "model.safetensors"
-    target_weights.write_bytes(b"weights")
+    names = [f"model-{i:05d}-of-00003.safetensors" for i in range(1, 4)]
+    index = json.dumps({"weight_map": dict(enumerate(names))})
+    (snapshot / "model.safetensors.index.json").write_text(index)
+    for name in names:
+        (snapshot / name).write_bytes(b"weights")
+    target_weights = snapshot / names[0]
     monkeypatch.setattr(engine, "feature", lambda name: name == "attach")
     monkeypatch.setattr(Fleet, "download", lambda self, variant: True)
     monkeypatch.setattr(catalog, "is_downloaded", lambda variant, *args, **kwargs: snapshot)
@@ -1852,9 +2700,21 @@ def test_attach_route_downloads_attaches_and_lists_the_local_variant(tmp_path, m
         assert argv[0] == snapshot and argv[-2:] == ["--format", "1"]
         out = Path(argv[argv.index("--out") + 1])
         out.mkdir(parents=True, exist_ok=True)
-        (out / "basal.json").write_text(json.dumps({"attached": {"base": "Qwen/Qwen3-4B", "revision": snapshot.name}}))
+        (out / "basal.json").write_text(
+            json.dumps(
+                {
+                    "prompt": 1,
+                    "readout": {"codes": "AB"},
+                    "attached": {"base": "Qwen/Qwen3-4B", "revision": snapshot.name},
+                }
+            )
+        )
+        (out / "CALIBRATION.json").write_text("{}")
+        (out / "tokenizer.json").write_text("{}")
+        (out / "model.safetensors.index.json").write_text(index)
         (out / "config.json").symlink_to(snapshot / "config.json")
-        (out / "model.safetensors").symlink_to(target_weights)
+        for name in names:
+            (out / name).symlink_to(snapshot / name)
 
     monkeypatch.setattr(jobs, "run_tool", fake_run_tool)
     app, fleet = app_for(tmp_path, [MINI])
@@ -1868,7 +2728,7 @@ def test_attach_route_downloads_attaches_and_lists_the_local_variant(tmp_path, m
         variant = next(item for item in client.get("/api/models").json()["models"] if item["family"] == "attached")
         assert variant["id"] == "attached/qwen-qwen3-4b"
         assert variant["local_dir"] == str(models / "attached" / "qwen-qwen3-4b")
-        assert variant["tier"] == "4.0B" and variant["weights_bytes"] == len(b"weights")
+        assert variant["tier"] == "4.0B" and variant["weights_bytes"] == 3 * len(b"weights")
         assert variant["downloaded"] and variant["uncalibrated"] and variant["attached"]
         assert variant["inspect_reason"] == "attached models cannot be inspected"
         assert not any(item["id"] == variant["id"] for item in client.get("/api/models").json()["suggestions"])
@@ -1876,6 +2736,7 @@ def test_attach_route_downloads_attaches_and_lists_the_local_variant(tmp_path, m
         fleet.runners[variant["id"]] = loaded
         assert client.delete(f"/api/attach/{variant['id']}").status_code == 409
         del fleet.runners[variant["id"]]
+        settings.set_models_dir(str(tmp_path / "relocated-models"))
         assert client.delete(f"/api/attach/{variant['id']}").status_code == 200
         assert not Path(variant["local_dir"]).exists() and target_weights.exists()
         assert settings.attached_models() == []
@@ -2115,6 +2976,68 @@ def test_attached_removal_waits_for_jobs_and_retains_corrupt_directory(tmp_path,
         release.set()
 
 
+def test_attached_directory_cleanup_does_not_block_status_requests(tmp_path, monkeypatch):
+    from basal_ui import engine
+    from basal_ui.routes import models as models_routes
+
+    models = tmp_path / "models"
+    settings.set_models_dir(str(models))
+    model = "attached/qwen-qwen3-4b"
+    out = models / model
+    out.mkdir(parents=True)
+    (out / "basal.json").write_text(
+        json.dumps({"attached": {"base": "Qwen/Qwen3-4B", "revision": catalog.ATTACH_REVISION}})
+    )
+    (out / "weights").write_bytes(b"weights")
+    settings.add_attached(
+        {
+            "id": model,
+            "base": "Qwen/Qwen3-4B",
+            "revision": catalog.ATTACH_REVISION,
+            "out_dir": str(out),
+            "format": 1,
+            "created": 1,
+        }
+    )
+    monkeypatch.setattr(engine, "feature", lambda name: name == "attach")
+    app, fleet = app_for(tmp_path, [MINI])
+    entered, release, status_done = threading.Event(), threading.Event(), threading.Event()
+    real_rmtree = models_routes.shutil.rmtree
+    responses = []
+
+    def held_rmtree(path):
+        entered.set()
+        assert release.wait(5)
+        return real_rmtree(path)
+
+    monkeypatch.setattr(models_routes.shutil, "rmtree", held_rmtree)
+    deleting = status = None
+    try:
+        with TestClient(app, base_url="http://127.0.0.1") as client:
+            try:
+                deleting = threading.Thread(target=lambda: responses.append(client.delete(f"/api/attach/{model}")))
+                deleting.start()
+                assert entered.wait(5)
+                status = threading.Thread(
+                    target=lambda: (responses.append(client.get("/api/status")), status_done.set())
+                )
+                status.start()
+                assert status_done.wait(2)
+            finally:
+                release.set()
+                if deleting is not None:
+                    deleting.join(5)
+                if status is not None:
+                    status.join(5)
+            assert not deleting.is_alive()
+            assert not status.is_alive()
+            assert [response.status_code for response in responses] == [200, 200]
+        assert not out.exists()
+    finally:
+        release.set()
+        fleet.shutdown()
+
+
 def test_attached_calibration_selection_requires_matching_fitted_model(tmp_path, monkeypatch):
     from basal_ui import engine
 
@@ -2151,7 +3074,12 @@ def test_attached_calibration_selection_requires_matching_fitted_model(tmp_path,
     selected = directory / "candidate.json"
     selected.write_text(json.dumps({"fitted_on": {"model": "other"}, "thresholds": {}}))
     monkeypatch.setattr(engine, "feature", lambda name: name == "attach")
-    app, _ = app_for(tmp_path, [MINI])
+    app, fleet = app_for(tmp_path, [MINI])
+    runner = fleet._runner(fleet.logs["basal-ui"])
+    runner.model, runner.model_repo, runner.state, runner.mode = model, "Qwen/Qwen3-4B", "ready", "eager"
+    runner.loaded_path, runner.options = str(out), {}
+    runner.models_entry = {"name": model}
+    fleet.runners[model] = runner
     with TestClient(app, base_url="http://127.0.0.1") as client:
         assert client.post("/api/calibrations/select", json={"id": model, "file": str(selected)}).status_code == 400
         assert settings.calibration_selection().get(model) is None
@@ -2159,6 +3087,21 @@ def test_attached_calibration_selection_requires_matching_fitted_model(tmp_path,
         assert client.post("/api/calibrations/select", json={"id": model, "file": str(selected)}).status_code == 200
         listed = next(m for m in client.get("/api/models").json()["models"] if m["id"] == model)
         assert listed["uncalibrated"]
+
+        for metadata in (None, "{invalid", "[]"):
+            metadata_path = out / "basal.json"
+            if metadata is None:
+                metadata_path.unlink()
+            else:
+                metadata_path.write_text(metadata)
+            for path, payload in (
+                ("/api/calibrations/select", {"id": model, "file": str(selected)}),
+                ("/api/load", {"id": model}),
+                ("/api/restart", {"id": model}),
+            ):
+                refused = client.post(path, json=payload)
+                assert refused.status_code == 400
+                assert refused.json()["code"] == "attached_calibration_metadata"
 
 
 def test_attached_record_survives_engine_without_attach(tmp_path, monkeypatch):
@@ -2452,8 +3395,8 @@ def test_attached_certification_requires_active_matching_thresholds(tmp_path, mo
 
 
 def test_attached_partial_cleanup_reports_retained_staging(tmp_path, monkeypatch):
-    from basal_ui import app as app_module
     from basal_ui import engine
+    from basal_ui.routes import models as models_routes
 
     settings.set_models_dir(str(tmp_path / "models"))
     model = "attached/qwen-qwen3-4b"
@@ -2478,7 +3421,7 @@ def test_attached_partial_cleanup_reports_retained_staging(tmp_path, monkeypatch
         }
     )
     monkeypatch.setattr(engine, "feature", lambda name: name == "attach")
-    real_rmtree = app_module.shutil.rmtree
+    real_rmtree = models_routes.shutil.rmtree
 
     def fail_after_partial(path, *args, **kwargs):
         path = Path(path)
@@ -2488,7 +3431,7 @@ def test_attached_partial_cleanup_reports_retained_staging(tmp_path, monkeypatch
             raise OSError("cleanup failed")
         return real_rmtree(path, *args, **kwargs)
 
-    monkeypatch.setattr(app_module.shutil, "rmtree", fail_after_partial)
+    monkeypatch.setattr(models_routes.shutil, "rmtree", fail_after_partial)
     app, fleet = app_for(tmp_path, [MINI])
     with TestClient(app, base_url="http://127.0.0.1") as client:
         response = client.delete(f"/api/attach/{model}")
@@ -2507,16 +3450,17 @@ def test_runner_calibration_origin_warning_is_process_scoped():
     warning = "basal: warning: CALIBRATION.json: copied; its temperatures and certified thresholds may not hold for this model"
     runner = Runner()
     old = SimpleNamespace(stdout=[warning + "\n"])
+    process = processes.CancellableProcess(old)
     runner.process = old
     with runner.lock:
-        reader = threading.Thread(target=runner._read_logs, args=(old,))
+        reader = threading.Thread(target=runner._read_logs, args=(process,))
         reader.start()
         reader.join(timeout=1)
         assert not reader.is_alive()  # PR #103 may join the reader while holding the Runner lock
     assert runner.status()["calibration_origin_warning"] == warning
     assert runner.status()["calibration_origin_warning_code"] == "calibration_origin"
     runner.process = SimpleNamespace(stdout=[])
-    runner._read_logs(old)
+    runner._read_logs(process)
     assert runner.status()["calibration_origin_warning"] is None
 
 
@@ -2762,7 +3706,13 @@ def test_cascade_api_start_routes_models_and_stops_when_member_unloads(tmp_path,
 
     monkeypatch.setattr(fleet_module, "rss_by_pgid", lambda: {})
     monkeypatch.setattr(fleet_module.subprocess, "Popen", lambda argv, **kwargs: (launched.append(argv), Process())[1])
-    monkeypatch.setattr(fleet_module.httpx, "get", lambda *args, **kwargs: SimpleNamespace(status_code=200))
+    monkeypatch.setattr(
+        fleet_module.httpx,
+        "get",
+        lambda *args, **kwargs: SimpleNamespace(
+            status_code=200, json=lambda: {"status": "ok", "ready": 1, "replicas": 1, "pools": {"main": 1}}
+        ),
+    )
     monkeypatch.setattr(fleet_module.Runner, "_terminate", lambda proc: None)
     with TestClient(app, base_url="http://127.0.0.1") as client:
         body = {"name": "tri", "kind": "escalate", "levels": [{"model": "a/one", "below": 0.8}, {"model": "b/two"}]}
@@ -2892,7 +3842,9 @@ def test_cascade_unloaded_during_health_check_does_not_become_ready(tmp_path, mo
     def health(*args, **kwargs):
         entered.set()
         assert release.wait(5)
-        return SimpleNamespace(status_code=200)
+        return SimpleNamespace(
+            status_code=200, json=lambda: {"status": "ok", "ready": 1, "replicas": 1, "pools": {"main": 1}}
+        )
 
     monkeypatch.setattr(fleet_module.httpx, "get", health)
     errors = []

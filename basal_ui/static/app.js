@@ -2,13 +2,38 @@
 'use strict';
 const $ = (s, root=document) => root.querySelector(s);
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const externalUrl=value=>{try{const url=new URL(value);return ['http:','https:'].includes(url.protocol)?url.href:null;}catch{return null;}};
 const gb = n => n == null ? '—' : `${(Number(n) / 1e9).toFixed(1)} GB`;
 let modelData = [], hw = null, examples = [], pollTimer = null, loadedMedia = [], selectedMedia = [], mediaSelection = 0, statusSequence = 0;
-let trafficData=null, trafficError=null, trafficMinutes=15, trafficGeneration=0, trafficInFlight=false, trafficPending=false, statusAvailable=false, statsAvailable=false, statusFailureNotified=false;
+let trafficData=null, trafficHistory=null, trafficError=null, trafficRecentError=null, memoryHistory=null, memoryHistoryError=null, trafficRange=['1h','24h','7d','30d','all'].includes(localStorage.getItem('basal-ui.dashboard-range'))?localStorage.getItem('basal-ui.dashboard-range'):'24h', refreshSeconds=[1,2,5,15,30].includes(Number(localStorage.getItem('basal-ui.dashboard-refresh')))?Number(localStorage.getItem('basal-ui.dashboard-refresh')):1, trafficGeneration=0, trafficInFlight=false, trafficPending=false, statusAvailable=false, statsAvailable=false, statusFailureNotified=false;
+let memoryData=null,memoryError=null,memorySequence=0,memoryInFlight=false;
 let sourceUrl=null, fetchInfo=null, replayLocked=false, fetchOperation=null, fetchGeneration=0, applyingFetch=false;
 let serveData=null, serveHost='127.0.0.1', statusCache=null, connectTab='curl';
 let selectedModel=localStorage.getItem('basal-ui.model')||'', previousDownloads=new Set(), rowsSignature='', playgroundSignature='';
+function setSelectedMedia(value){selectedMedia=value;}
+const mcpGroup=document.createElement('fieldset');
+mcpGroup.className='mcp-settings';
+ mcpGroup.innerHTML=`<legend>${t('MCP')}</legend><div class="mcp-setting"></div><p id="mcpAvailability" class="muted" role="status"></p><div class="mcp-hint"></div><div class="field"><span>${t('Endpoint')}</span><code id="mcpEndpoint"></code></div><div class="field" id="mcpClient"><span>${t('Client connection')}</span><pre><code id="connectMcp"></code></pre><div class="mcp-connect-hint"></div><button id="copyMcpConnect" class="btn ghost icon-button" type="button" data-variant="outline">${t('Copy snippet')}</button></div>`;
+$('.serve-actions').before(mcpGroup);
+const mcpSetting=$('#serveMcp').closest('label');
+mcpGroup.querySelector('.mcp-setting').append(mcpSetting);
+mcpSetting.querySelector('input').setAttribute('aria-describedby','mcpHint');
+mcpGroup.querySelector('.mcp-hint').append($('#mcpHint'));
+mcpGroup.querySelectorAll('.field')[1].querySelector('pre code').replaceWith($('#connectMcp'));
+mcpGroup.querySelector('.mcp-connect-hint').append($('#mcpConnectHint'));
+$('#connectTabs [data-connect="mcp"]').remove();
+$('[data-connect-panel="mcp"]').remove();
 let rankAvailable=false;
+Object.assign(window.BasalUI, {api: (...args) => window.api(...args), esc, setChecked, confirmDialog, toast, $, gb, t, ts, tp});
+Object.defineProperties(window.BasalUI, {
+  modelData: {configurable: true, get: () => modelData},
+  statusCache: {configurable: true, get: () => statusCache},
+  serveData: {configurable: true, get: () => serveData, set: value => { serveData = value; }},
+  hw: {configurable: true, get: () => hw},
+  examples: {configurable: true, get: () => examples},
+  selectedModel: {configurable: true, get: () => selectedModel},
+  selectedMedia: {configurable: true, get: () => selectedMedia},
+});
 function httpFailure(status,message,code) {
   const hint={422:t('Invalid request: revise the input.'),503:code==='OVERLOADED'?t('Model is busy. Wait and retry.'):t('Service unavailable: if GPU memory is exhausted, shorten the input or unload another model before retrying manually.'),500:t('Internal server error: inspect model logs and request ID.')}[status];
   return `${status?`HTTP ${status}. `:''}${hint?hint+' ':''}${message}`;
@@ -19,13 +44,14 @@ async function api(path, options={}) {
   try { data = text ? JSON.parse(text) : null; } catch { data = text; }
   if (!response.ok) {  // basal-ui: {"detail": msg}; basal-serve 422: {"error": msg, "detail": [{"msg"}]}
     const nested=data?.detail&&typeof data.detail==='object'&&!Array.isArray(data.detail)?data.detail:null;
-    const detail = typeof data?.detail === 'string' ? data.detail : typeof nested?.detail === 'string' ? nested.detail : typeof data?.error === 'string' ? data.error : Array.isArray(data?.detail) ? data.detail.map(d => d?.msg).filter(Boolean).join('; ') : null;
+    const detail = typeof data?.detail === 'string' ? data.detail : typeof nested?.detail === 'string' ? nested.detail : typeof nested?.message === 'string' ? nested.message : typeof nested?.error?.message === 'string' ? nested.error.message : typeof data?.error === 'string' ? data.error : Array.isArray(data?.detail) ? data.detail.map(d => d?.msg).filter(Boolean).join('; ') : null;
     const raw=detail||data?.error?.message||(typeof data==='string'?data:JSON.stringify(data,null,2))||response.statusText;
-    const code=data?.code||nested?.code||data?.error?.code;
+    const code=data?.code||nested?.code||nested?.error?.code||data?.error?.code;
+    const params=data?.params??nested?.params??nested?.error?.params??data?.error?.params;
     const upstream=raw.match(/^Comparison server returned HTTP (\d+)$/);
-    const message=code==='UNSUPPORTED_FOR_COMPARISON'?comparisonFailure(raw):code==='CONSENT_REQUIRED'?t('Consent is required to send requests to {host}',{host:raw.split(' ').at(-1)}):upstream?t('Comparison server returned HTTP {status}',{status:upstream[1]}):code?ts(t(raw),code,data.params??nested?.params):t(raw);
+    const message=code==='UNSUPPORTED_FOR_COMPARISON'?comparisonFailure(raw):code==='CONSENT_REQUIRED'?t('Consent is required to send requests to {host}',{host:raw.split(' ').at(-1)}):upstream?t('Comparison server returned HTTP {status}',{status:upstream[1]}):code?ts(t(raw),code,params):t(raw);
     const id=response.headers.get('x-request-id');
-    const error=new Error(`${httpFailure(response.status,message,code)}${id?` [request ${id}]`:''}`); error.code=data?.code; error.status=response.status; error.detail=raw; throw error;
+    const error=new Error(`${httpFailure(response.status,message,code)}${id?` [request ${id}]`:''}`); error.code=code; error.params=params; error.status=response.status; error.detail=raw; throw error;
   }
   return data;
 }
@@ -99,19 +125,27 @@ function applyTheme(theme) {
   document.querySelectorAll('[data-theme-choice]').forEach(button=>button.setAttribute('aria-pressed',String(button.dataset.themeChoice===value)));
   localStorage.setItem('basal-ui.theme',value);
 }
-document.querySelectorAll('[data-theme-choice]').forEach(b=>b.onclick=()=>{applyTheme(b.dataset.themeChoice);$('.appearance-controls details').open=false;});
+document.querySelectorAll('[data-theme-choice]').forEach(b=>b.onclick=()=>{applyTheme(b.dataset.themeChoice);const menu=b.closest('.appearance-controls details');if(menu){menu.open=false;menu.querySelector('summary').focus();}});
 applyTheme(localStorage.getItem('basal-ui.theme')||'system');
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change',()=>{if((localStorage.getItem('basal-ui.theme')||'system')==='system')applyTheme('system');});
 document.addEventListener('click',e=>{const b=e.target.closest('[data-close]');if(b)$('#'+b.dataset.close).close();});
+document.addEventListener('keydown',event=>{
+  const menu=document.querySelector('.nav-tools[open],.appearance-controls details[open]');
+  if(event.key==='Tab'&&!event.shiftKey&&event.target===menu?.querySelector('summary')){
+    const first=menu.querySelector('.header-menu-panel button:not(:disabled)');
+    if(first){event.preventDefault();first.focus();}
+  }
+});
 document.addEventListener('keydown',e=>{
+  if(document.querySelector('dialog[open]'))return;
   const typing=e.target.matches('input,textarea,select,[contenteditable=true]');
-  if((e.ctrlKey||e.metaKey)&&e.key==='Enter'&&!$('#playground').hidden&&!document.querySelector('dialog[open]')){e.preventDefault();$('#sendButton').click();}
+  if((e.ctrlKey||e.metaKey)&&e.key==='Enter'&&!$('#playground').hidden){e.preventDefault();$('#sendButton').click();}
   else if(!typing&&e.key==='?'&&!e.ctrlKey&&!e.metaKey&&!e.altKey){e.preventDefault();$('#shortcutsDialog').showModal();}
   else if(e.altKey&&!e.ctrlKey&&!e.metaKey&&/^Digit[0-9]$/.test(e.code)){const target=document.querySelector(`.side-nav [data-shortcut="${e.code.slice(5)}"]`);if(target){e.preventDefault();showView(target.dataset.view,true);}}
 });
 document.addEventListener('click',event=>{if(recording && event.target.closest('#dt-run')){event.preventDefault();event.stopImmediatePropagation();$('#decisionCompare .dt-error').textContent=t('Finish recording before sending.');$('#decisionCompare .dt-error').hidden=false;}},true);
 document.addEventListener('click',event=>{if(!event.target.closest('.replay-request'))replayIntent++;},true);
-document.addEventListener('input',event=>{if(event.target.closest('#playground'))replayIntent++;});
+document.addEventListener('input',event=>{if(event.target.closest('#playground')){replayIntent++;if(recording && !event.target.closest('#recordAudio'))cancelRecording();}});
 document.addEventListener('change',event=>{
   if(event.target.matches('input[type=checkbox]'))event.target.setAttribute('aria-checked',String(event.target.checked));
 });
@@ -128,9 +162,10 @@ $('#shortcutViews').innerHTML=[...document.querySelectorAll('.side-nav [data-sho
   .map(button=>`<p><kbd>Alt + ${button.dataset.shortcut}</kbd> ${esc(t(button.textContent.trim()))}</p>`).join('');
 function setChecked(input, value) {
   input.checked=Boolean(value);
-  input.setAttribute('aria-checked',String(input.checked));
+  if(input.getAttribute('role')==='switch')input.setAttribute('aria-checked',String(input.checked));
 }
-document.querySelectorAll('input[type=checkbox]').forEach(input=>{input.setAttribute('role','switch');setChecked(input,input.checked);});
+document.querySelectorAll('input.switch').forEach(input=>input.setAttribute('role','switch'));
+document.querySelectorAll('input[type=checkbox][role=switch]').forEach(input=>input.setAttribute('aria-checked',String(input.checked)));
 document.querySelectorAll('.icon-button').forEach(button=>{
   const icon=button.id==='logsToggle'
     ?'<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 4h12v12H4zM7 8h6M7 11h6M7 14h3"/></svg>'
@@ -166,11 +201,28 @@ function renderModels(data) {
   const suggestions = data.suggestions || [];
   renderSuggestions(suggestions);
   const slots = new Map(suggestions.map(s => [s.id, s.slot]));
-  const older = $('#olderToggle').checked, showBad = $('#notRunnableToggle').checked, downloadedOnly = $('#downloadedToggle').checked;
-  const list = modelData.filter(m => (!backendModelFilter||backendModelFilter.ids.has(m.id)) && (older || !['basal-1.0','basal-1.5'].includes(m.family)) && (showBad || m.runnable || m.media_mode) && (!downloadedOnly || m.downloaded));
+  const older = $('#olderToggle').checked, runAvailabilityFilter = $('#modelRunAvailabilityFilter').value;
+  const query=$('#modelSearch').value.trim().toLowerCase(), downloadFilter=$('#modelDownloadFilter').value,
+    loadFilter=$('#modelLoadFilter').value, compatibilityFilter=$('#modelCompatibilityFilter').value, fitFilter=$('#modelFitFilter').value;
+  const activeFilters=Boolean(query||downloadFilter||loadFilter||compatibilityFilter||fitFilter||older||runAvailabilityFilter!=='available');
+  $('#clearModelFilters').disabled=!activeFilters;
+  const list = modelData.filter(m => {
+    const download=statusAvailable?statusCache?.downloads?.[m.repo]:null, downloading=statusAvailable?Boolean(download&&!download.error&&download.id===m.id):null;
+    const runner=statusCache?.models?.find(x=>x.id===m.id), loaded=statusAvailable?Boolean(runner&&['ready','starting','downloading'].includes(runner.state)):null;
+    const compatible=m.model_compatible;
+    const runAvailable=Boolean(m.runnable||m.media_mode);
+    return (!backendModelFilter||backendModelFilter.ids.has(m.id))
+      && (older || !['basal-1.0','basal-1.5'].includes(m.family))
+      && (runAvailabilityFilter==='any' || runAvailable===(runAvailabilityFilter==='available'))
+      && (!query || [m.id,m.repo,m.family,m.tier,m.label].some(value=>String(value||'').toLowerCase().includes(query)))
+      && (!downloadFilter || (downloadFilter==='downloaded'?m.downloaded:downloadFilter==='downloading'?downloading===true:m.downloaded===false&&downloading===false))
+      && (!loadFilter || (loadFilter==='loaded'?loaded===true:loaded===false))
+      && (!compatibilityFilter || (compatibilityFilter==='compatible'?compatible===true:compatible===false))
+      && (!fitFilter || (m.fit||'unknown')===fitFilter);
+  });
   list.sort((a,b) => familyOrder(b.family)-familyOrder(a.family) || tierOrder(a.tier)-tierOrder(b.tier) || a.port.localeCompare(b.port));
   const groups = new Map(); for (const m of list) { if (!groups.has(m.family)) groups.set(m.family, []); groups.get(m.family).push(m); }
-  if (!list.length) { $('#modelsTable').innerHTML = `<div class="empty">${t('No models match these filters.')}</div>`; return; }
+  if (!list.length) { $('#modelsTable').innerHTML = `<div class="empty"><p>${t('No models match these filters.')}</p><button type="button" class="outline-action" data-clear-model-filters>${t('Clear filters')}</button></div>`; return; }
   let html = '';
   const tableHead=`<table class="model-variants"><colgroup><col style="width:20%"><col style="width:13%"><col style="width:9%"><col style="width:11%"><col style="width:8%"><col style="width:9%"><col style="width:30%"></colgroup><thead><tr><th>${t('Tier')}</th><th>${t('Format')}</th><th>${t('Size')}</th><th>${t('Est. memory')}</th><th>${t('Fit')}</th><th>${t('Fit now')}</th><th>${t('Action')}</th></tr></thead><tbody>`;
   for (const [family, rows] of groups) {
@@ -183,9 +235,9 @@ function renderModels(data) {
       const slot = slots.get(m.id);
       const mediaReasonText = ts(m.media_reason, m.media_reason_code, m.media_reason_params);
       const mediaReason = !m.media_mode && (m.media || []).length ? `<small class="muted">${esc(mediaReasonText || '')}</small>` : '';
-      const downloadStatus=statusCache?.downloads?.[m.repo], loaded=statusCache?.models?.find(x=>x.id===m.id);
+      const downloadStatus=statusAvailable?statusCache?.downloads?.[m.repo]:null, loaded=statusAvailable?statusCache?.models?.find(x=>x.id===m.id):null;
       const downloadButton=downloadControl(m,downloadStatus);
-      const actions=`${m.downloaded?diskActions(m,false):m.attached?'':downloadButton}${m.runnable&&(!m.attached||m.downloaded)?optionsButton(m.id,false,'save'):''}${m.attached?`<button type="button" class="remove-attached destructive" data-id="${esc(m.id)}">${t('Remove')}</button>`:!loaded&&m.downloaded?deleteButton(m.id):''}`;
+      const actions=`${m.downloaded?diskActions(m,false):m.attached?'':downloadButton}${m.runnable&&(!m.attached||m.downloaded)?optionsButton(m.id,false,'save'):''}${m.attached?`<button type="button" class="remove-attached destructive" data-id="${esc(m.id)}">${t('Remove')}</button>`:statusAvailable&&!loaded&&m.downloaded?deleteButton(m.id):''}`;
       html += `<tr class="${m.runnable||m.media_mode?'':'not-runnable'}"><td class="model-tier"><span class="model-name">${esc(m.tier)}</span>${reason}${mediaReason}</td><td class="model-format">${esc(m.label)} ${m.attached?`<span class="chip">${t('Attached')}</span>`:''}${m.community?`<span class="chip">${t('community')}</span>`:''}${m.revision?`<span class="chip">${t('revision {revision}',{revision:esc(m.revision)})}</span>`:''}${m.downloaded?`<small class="model-downloaded muted">${t('On disk')}${m.downloaded_bytes==null?'':` · ${gb(m.downloaded_bytes)}`}</small>`:''}</td><td class="model-size">${gb(m.weights_bytes)}</td><td class="model-size">${gb(m.est_memory_bytes)}</td><td><span class="badge ${classes}">${esc(t(m.fit || 'unknown'))}</span></td><td><span class="badge ${nowClasses}">${esc(t(m.fit_now || 'unknown'))}</span></td><td><div class="model-actions"><button type="button" class="model-card-open" data-id="${esc(m.id)}" aria-label="${t('Model information')}">ⓘ</button>${actions}</div></td></tr>`;
     }
     html += '</tbody></table></div></section>';
@@ -200,13 +252,13 @@ document.addEventListener('click',e=>{
   const id=b.dataset.id;
   if(b.classList.contains('download-model'))act(async()=>{await api('/api/download',{method:'POST',body:JSON.stringify({id})});await refreshStatus();});
   else if(b.classList.contains('unload-model'))act(()=>unloadOne(id));
-  else if(b.classList.contains('delete-model'))act(()=>deleteModel(id));
+  else if(b.classList.contains('delete-model'))deleteModel(id);
   else act(()=>loadModel(id,b.dataset.media==='true',b.dataset.mode||null));
 });
 async function deleteModel(id) {
   const model=modelData.find(m=>m.id===id);
   if(!model||!await confirmDialog({title:t('Delete model from disk?'),description:t('{model} will be removed from disk.',{model:`${model.family} ${model.tier} (${model.label})`}),confirmLabel:t('Delete'),destructive:true}))return;
-  await api('/api/models/delete',{method:'POST',body:JSON.stringify({id})}); toast(t('Model deleted')); await loadModels();
+  await act(async()=>{await api('/api/models/delete',{method:'POST',body:JSON.stringify({id})});toast(t('Model deleted'));await loadModels();});
 }
 // "basal-2.0" / "basal-omni-1.0" written the way basal.si5.pl writes the family names
 function familyMark(family) {
@@ -220,20 +272,26 @@ function downloadControl(m, progress) {
   return `<button class="download-model" data-id="${esc(m.id)}">${t('Download')}</button>${progress?.error?`<span class="reason">${esc(progress.error)}</span>`:''}`;
 }
 function renderSuggestions(suggestions) {
-  if (!suggestions.length) { $('#suggested').innerHTML = `<div class="empty">${t('Nothing fits the memory available now; free memory or use All models')}</div>`; return; }
+  const browseAll = `<button type="button" class="dashboard-link suggestion-catalog-link">${t('Browse all models')} →</button>`;
+  if (!suggestions.length) {
+    $('#suggested').innerHTML = `<div class="empty">${t('Nothing fits the memory available now; free memory or use All models')}</div>${browseAll}`;
+    return;
+  }
   const models = new Map(modelData.map(m => [m.id, m]));
   $('#suggested').innerHTML = `<div class="suggestion-grid">${suggestions.map(s => {
     const m=models.get(s.id);if(!m)return '';
     const why=esc(ts(s.why,s.why_code,s.why_params)).replace(/(--[a-z][\w-]*(?: [a-z][\w.-]*)?)/g,'<code>$1</code>');
+    const reasons=(s.reasons||[]).map(reason=>`<li>${esc(t(reason))}</li>`).join('');
     const loaded=statusCache?.models?.find(x=>x.id===m.id), chosenMode=recommendationBackend!=='automatic'||s.media?s.mode:null, mode=chosenMode?` data-mode="${esc(chosenMode)}"`:'';
     const media=s.media&&s.media_available!==false, estimate=s.est_memory_bytes;
     const fit=s.fit_now||s.fit;
     const load=m.downloaded&&!loaded&&(s.media?media:m.runnable||s.mode)?`<button type="button" class="load-model primary" data-id="${esc(m.id)}" data-media="${media}"${mode}>${t(media?'Load with media':'Load')}</button>`:'';
     const setup=s.media_available===false?`<p class="reason">${esc(ts(s.media_reason,s.media_reason_code,s.media_reason_params))}</p><a class="dashboard-link" href="#backends">${t('Install media add-on')} →</a>`:'';
     const action=`<div class="controls">${loaded?diskActions(m):!m.downloaded?downloadControl(m,statusCache?.downloads?.[m.repo]):load}${optionsButton(m.id,false,'save')}${m.downloaded&&!loaded?deleteButton(m.id):''}</div>`;
-    return `<article class="suggestion-card${m.media.length?' omni':''}"><div class="eyebrow">${esc(t(s.slot.replace('_',' ')))}</div><h3>${familyMark(m.family)}</h3><button type="button" class="model-card-open" data-id="${esc(m.id)}" aria-label="${t('Model information')}">ⓘ</button><div class="suggestion-tier">${esc(m.tier)} · ${esc(m.label)}</div><div class="chips">${m.media.map(kind=>`<span class="chip media">${esc(mediaTitle([kind]))}</span>`).join('')}${s.mode?`<span class="chip">${esc(s.mode)}</span>`:''}</div><div><span class="suggestion-meta">${gb(m.weights_bytes)} → ${gb(estimate)} ${t('est. memory')}</span></div><div><span class="badge fit-${esc(fit||'unknown')}">${esc(t(fit||'unknown'))}</span></div><p class="why">${why}</p>${setup}${m.downloaded?`<div class="suggestion-downloaded">✓ ${gb(m.downloaded_bytes)} ${t('downloaded')}</div>`:''}${action}</article>`;
-  }).join('')}</div>`;
+    return `<article class="suggestion-card${m.media.length?' omni':''}"><div class="eyebrow">${esc(t(s.slot.replace('_',' ')))}</div><h3>${familyMark(m.family)}</h3><button type="button" class="model-card-open" data-id="${esc(m.id)}" aria-label="${t('Model information')}">ⓘ</button><div class="suggestion-tier">${esc(m.tier)} · ${esc(m.label)}</div><div class="chips">${m.media.map(kind=>`<span class="chip media">${esc(mediaTitle([kind]))}</span>`).join('')}${s.mode?`<span class="chip">${esc(s.mode)}</span>`:''}</div><div><span class="suggestion-meta">${gb(m.weights_bytes)} → ${gb(estimate)} ${t('est. memory')}</span></div><div><span class="badge fit-${esc(fit||'unknown')}">${esc(t(fit||'unknown'))}</span></div><p class="why">${why}</p><ul class="suggestion-reasons">${reasons}</ul><p class="suggestion-estimate-note">${t('Memory fit is an estimate, not a reservation or an Inference test.')}</p>${setup}${m.downloaded?`<div class="suggestion-downloaded">✓ ${gb(m.downloaded_bytes)} ${t('downloaded')}</div>`:''}${action}</article>`;
+  }).join('')}</div>${browseAll}`;
 }
+$('#suggested').addEventListener('click',event=>{if(event.target.closest('.suggestion-catalog-link')){selectModelsTab('all');$('#allModelsTab').focus();}});
 document.addEventListener('click',e=>{const b=e.target.closest('.model-card-open');if(b)act(()=>openModelCard(b.dataset.id));});
 async function openModelCard(id) {
   const c=await api(`/api/models/card?id=${encodeURIComponent(id)}`);
@@ -243,7 +301,8 @@ async function openModelCard(id) {
   const facts=[['Quantisation',sameScheme?null:scheme],['Size',gb(c.size_bytes)],['Media',(c.media||[]).join(', ')||t('none')],['Mode',`${c.assessment?.mode||'—'} · ${c.assessment?.runnable?t('runnable'):assessmentReason||t('not runnable')}`],['Serving',c.quantisation?.engine],['Fit',c.assessment?.fit],['Fit now',c.assessment?.fit_now],['Estimated memory',gb(c.assessment?.est_memory_bytes)],['Downloaded',c.downloaded?t('yes'):t('no')],['Local directory',c.local_dir],['Cached revisions',(c.revisions||[]).join(', ')]];
   const entry=c.loaded, shipped=c.shipped_calibration;
   $('#modelCardTitle').textContent=[c.family,c.tier,c.label].filter(Boolean).join(' · ')||c.id;
-  $('#modelCardRepo').innerHTML=`<a href="${esc(c.url)}" target="_blank" rel="noopener">${esc(c.repo)}</a> · ${esc(c.author||'')}${c.community?` <span class="chip">${t('community')}</span>`:''}${c.base_repo?` · ${t('base')} ${esc(c.base_repo)}${c.base_revision?` @ ${esc(c.base_revision)}`:''}`:''}`;
+  const repoUrl=externalUrl(c.url);
+  $('#modelCardRepo').innerHTML=`${repoUrl?`<a href="${esc(repoUrl)}" target="_blank" rel="noopener">${esc(c.repo)}</a>`:esc(c.repo)} · ${esc(c.author||'')}${c.community?` <span class="chip">${t('community')}</span>`:''}${c.base_repo?` · ${t('base')} ${esc(c.base_repo)}${c.base_revision?` @ ${esc(c.base_revision)}`:''}`:''}`;
   const shown=facts.filter(([,v])=>v!=null&&v!==''&&v!=='—').map(([k,v])=>[k,k==='Fit'||k==='Fit now'?t(v):v]), wide=new Set(['Local directory','Cached revisions']);  // compact: facts this checkpoint does not have are left out; paths and hashes take a whole row
   $('#modelCardBody').innerHTML=`<dl class="model-card-facts">${shown.map(([k,v])=>`<dt${wide.has(k)?' class="wide"':''}>${esc(t(k))}</dt><dd${wide.has(k)?' class="wide"':''}>${esc(v)}</dd>`).join('')}</dl>${c.quantisation?.description?`<h3>${t('Quantisation')}</h3><p>${esc(c.quantisation.description)}</p>`:''}<h3>${t('Shipped calibration')}</h3>${shipped?.error?`<p class="reason">${esc(shipped.error)}</p>`:shipped?`${shipped.fitted_on&&typeof shipped.fitted_on==='object'?`<p>${t('Fitted on {date} · {decisions} decisions',{date:esc(shipped.fitted_on.data||'—'),decisions:esc(shipped.fitted_on.decisions??'—')})}</p>`:''}<div class="chips">${thresholdCell(shipped.thresholds)}</div>`:`<p class="muted">${t('None')}</p>`}<details><summary>${t('Prompt format')}</summary><pre>${esc(JSON.stringify(c.basal_json?.prompt_format??c.basal_json??null,null,2))}</pre></details>${entry?`<details><summary>${t('Loaded entry')}</summary><pre>${esc(JSON.stringify(Object.fromEntries(['mode','orders','prompt_format','layout','vllm_preset','certified','context'].filter(k=>entry[k]!=null).map(k=>[k,entry[k]])),null,2))}</pre></details>`:''}${c.readme?`<details><summary>${t('README')}</summary><pre>${esc(c.readme)}</pre></details>`:''}`;  // the long JSON / README blocks start collapsed
   $('#modelCardDialog').showModal();
@@ -270,8 +329,9 @@ function idleUnloadMessage(reason){return tp(reason.minutes,'Unloaded after {n} 
 // Model manager: load (text or media, or with options) and unload the models on disk
 function diskActions(m, details=true) {
   const loaded=statusCache?.models?.find(x=>x.id===m.id);
-  if(loaded)return `<span class="chip">${esc(t(loaded.state==='ready'?'loaded':loaded.state))}</span><button type="button" class="unload-model" data-id="${esc(m.id)}">${t('Unload')}</button>`;
+  if(loaded)return `<span class="chip">${esc(t(loaded.state==='ready'?'loaded':loaded.state))}${statusAvailable?'':` · ${t('stale')}`}</span><button type="button" class="unload-model outline-action" data-id="${esc(m.id)}">${t('Unload')}${statusAvailable?'':` · ${t('stale')}`}</button>`;
   if(!m.runnable&&!m.media_mode){const reason=ts(m.reason,m.reason_code,m.reason_params)||t('not runnable here');return `<span class="reason" title="${esc(reason)}">${esc(reason)}</span>`;}
+  if(!statusAvailable)return `<span class="muted">${t('Model status unavailable')}</span>`;
   const media=m.media_mode?`<button type="button" class="load-model load-media-model" data-id="${esc(m.id)}" data-media="true" title="${esc(mediaTitle(m.media||[]))}">${t('Load with media')}</button>`:'';
   const noMediaText=ts(m.media_reason,m.media_reason_code,m.media_reason_params);
   const noMedia=!m.media_mode&&(m.media||[]).length?`<small class="muted">${esc(noMediaText||'')}</small>`:'';
@@ -331,9 +391,9 @@ document.addEventListener('click',event=>{
   $('#modelLoaderDialog').close();
 });
 let audioSettingsVersion=0, audioSettingsRead=0, audioSettingsSaving=false;
-$('#keepHistoryAudio').indeterminate=true;$('#keepHistoryAudio').setAttribute('aria-checked','mixed');
+$('#keepHistoryAudio').indeterminate=true;
 function audioSettingsUnknown() {
-  const input=$('#keepHistoryAudio');input.indeterminate=true;input.setAttribute('aria-checked','mixed');input.disabled=true;
+  const input=$('#keepHistoryAudio');input.indeterminate=true;input.disabled=true;
   $('#historyAudioError').textContent=t('History audio setting is unknown. Reload the page to check it.');$('#historyAudioError').hidden=false;
 }
 function applyAudioSettings(settings) {
@@ -355,11 +415,11 @@ async function loadSettings() {
 }
 async function refreshUpdates() {
   try {
-    const d=await api('/api/updates');
-    const parts=[];
-    if(d.newer)parts.push(`<div class="card"><button type="button" data-dismiss-update aria-label="${t('Dismiss')}">×</button><strong>${t('basal-ui {latest} is available — you have {installed}',{latest:esc(d.latest),installed:esc(d.installed)})}</strong> <a href="${esc(d.url)}" target="_blank" rel="noopener">${t('Release notes')}</a></div>`);
-    const engine=d.engine||{};
-    if(engine.newer)parts.push(`<div class="card"><button type="button" data-dismiss-update aria-label="${t('Dismiss')}">×</button><strong>${engine.latest_supported?t('basal engine {latest} is available — you have {installed}',{latest:esc(engine.latest),installed:esc(engine.version)}):t('basal engine {latest} is released; this basal-ui supports {supported}',{latest:esc(engine.latest),supported:esc(engine.supported)})}</strong> <a href="${esc(engine.url)}" target="_blank" rel="noopener">${t('Release notes')}</a></div>`);
+    const d=await api('/api/updates'),parts=[];
+    const releaseUrl=d.newer?externalUrl(d.url):null;
+    if(d.newer)parts.push(`<div class="card"><button type="button" data-dismiss-update aria-label="${t('Dismiss')}">×</button><strong>${t('basal-ui {latest} is available — you have {installed}',{latest:esc(d.latest),installed:esc(d.installed)})}</strong> ${releaseUrl?`<a href="${esc(releaseUrl)}" target="_blank" rel="noopener">${t('Release notes')}</a>`:''}</div>`);
+    const engine=d.engine||{},engineUrl=engine.newer?externalUrl(engine.url):null;
+    if(engine.newer)parts.push(`<div class="card"><button type="button" data-dismiss-update aria-label="${t('Dismiss')}">×</button><strong>${engine.latest_supported?t('basal engine {latest} is available — you have {installed}',{latest:esc(engine.latest),installed:esc(engine.version)}):t('basal engine {latest} is released; this basal-ui supports {supported}',{latest:esc(engine.latest),supported:esc(engine.supported)})}</strong> ${engineUrl?`<a href="${esc(engineUrl)}" target="_blank" rel="noopener">${t('Release notes')}</a>`:''}</div>`);
     const badge=$('#engineBadge');
     badge.hidden=!engine.experimental;
     if(engine.experimental){badge.textContent=t('experimental engine {version}',{version:`${engine.version}${engine.commit?'@'+engine.commit.slice(0,7):''}`});badge.title=t('basal-ui supports engine {supported}',{supported:engine.supported});}
@@ -407,9 +467,8 @@ async function loadModels(refresh=false) {
 }
 async function loadModel(id, media=false, mode=null) {
   if(mode)return openLoadOptions(id,media,'load',mode);
-  statusSequence++;
   try { await api('/api/load', {method:'POST', body:JSON.stringify({id,...(media?{media:true}:{})})}); toast(t('Model load started')); await refreshStatus(); }
-  catch (e) { showStatusError(e.message); }
+  catch (e) { showStatusError(e.message); await refreshStatus(); }
 }
 function showStatusError(text) { if(text)toast(text,'error'); }
 function mediaTitle(kinds) { return kinds.map(kind => kind === 'image' ? t('images') : kind === 'audio' ? t('audio') : kind).join(` ${t('and')} `); }
@@ -486,8 +545,9 @@ async function selectMedia(files, append=false) {
 }
 // One capture owns its permission, tracks, recorder and decode; replacement invalidates all callbacks.
 let recording=null;
+$('#recordAudio').textContent=t('Record');
 function recordingUI(message='') {
-  $('#recordAudio').textContent=t(recording?(recording.phase==='pending'?'Cancel microphone request':recording.phase==='recording'?'Stop recording':'Cancel recording'):'Record audio');
+  $('#recordAudio').textContent=t(recording?(recording.phase==='pending'?'Cancel microphone request':recording.phase==='recording'?'Stop recording':'Cancel recording'):'Record');
   $('#recordStatus').textContent=message?t(message):'';
   $('#sendButton').disabled=Boolean(recording);
   const active=recording?.phase==='recording';
@@ -529,24 +589,25 @@ async function startRecording() {
   if(!model || !(model.media||[]).includes('audio')){showMediaError(t('This model does not support {kind}',{kind:'audio'}));return;}
   if(!window.isSecureContext){showMediaError(t('Microphone recording requires HTTPS or a loopback address.'));return;}
   if(!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder || !window.AudioContext || !window.OfflineAudioContext){showMediaError(t('This browser does not support microphone recording.'));return;}
-  showMediaError();const session={model:selectedModel,generation:model.generation,phase:'pending',chunks:[]};recording=session;recordingUI('Waiting for microphone permission…');
+  showMediaError();const session={model:selectedModel,generation:model.generation,mediaGeneration:mediaSelection,phase:'pending',chunks:[]};recording=session;recordingUI('Waiting for microphone permission…');
   try {
     const stream=await navigator.mediaDevices.getUserMedia({audio:true});
     if(recording!==session){stream.getTracks().forEach(track=>track.stop());return;}
     session.stream=stream;stream.getAudioTracks().forEach(track=>track.addEventListener('ended',()=>{if(recording===session && session.phase==='recording'){cancelRecording();showMediaError(t('Microphone access was interrupted. Try again.'));}}));session.context=new AudioContext();session.source=session.context.createMediaStreamSource(stream);session.analyser=session.context.createAnalyser();session.source.connect(session.analyser);
-    session.recorder=new MediaRecorder(stream);session.recorder.ondataavailable=e=>{if(e.data.size)session.chunks.push(e.data);};
-    session.recorder.onerror=()=>{if(recording===session){cancelRecording();showMediaError(t('Recording failed. Check your microphone and try again.'));}};
+    session.recorder=new MediaRecorder(stream);session.bytes=0;session.recorder.ondataavailable=e=>{if(recording!==session||session.failed||!e.data.size)return;session.bytes+=e.data.size;if(session.bytes>20*1024*1024){cancelRecording();showMediaError(t('Recording is empty or exceeds the 30-second or 20 MiB limit.'));return;}session.chunks.push(e.data);};
+    session.recorder.onerror=()=>{session.failed=true;if(recording===session){recording=null;recordingUI();showMediaError(t('Recording failed. Check your microphone and try again.'));}releaseCapture(session);};
     session.recorder.onstop=async()=>{
       session.recorder.ondataavailable=null;session.recorder.onstop=null;session.recorder.onerror=null;
-      if(recording!==session)return;
+      if(session.failed){releaseCapture(session);return;}
+      if(recording!==session){releaseCapture(session);return;}
       try{
         const blob=new Blob(session.chunks,{type:session.recorder.mimeType});if(!blob.size)throw new Error('empty');
         const context=new AudioContext();session.decodeContext=context;let decoded;
         try{decoded=await context.decodeAudioData(await blob.arrayBuffer());}finally{if(context.state!=='closed')await context.close();session.decodeContext=null;}
-        if(recording!==session)return;
+        if(recording!==session||mediaSelection!==session.mediaGeneration)return;
         if(decoded.duration>30 || !decoded.length)throw new Error('limit');
         const length=Math.ceil(decoded.duration*16000),offline=new OfflineAudioContext(1,length,16000),source=offline.createBufferSource();source.buffer=decoded;source.connect(offline.destination);source.start();
-        const rendered=await offline.startRendering();if(recording!==session)return;
+        const rendered=await offline.startRendering();if(recording!==session||mediaSelection!==session.mediaGeneration)return;
         const file=wavFile(rendered);const added=await selectMedia([file],true);
         if(recording!==session)return;
         recording=null;recordingUI(added?'Recording added.':'');
@@ -560,38 +621,89 @@ async function startRecording() {
 }
 $('#recordAudio').addEventListener('click',startRecording);
 document.addEventListener('keydown',event=>{if(event.key==='Escape' && recording){event.preventDefault();if(recording.phase==='recording')finishRecording(recording);else cancelRecording();}});
+document.addEventListener('keydown',event=>{
+  const menu=document.querySelector('.nav-tools[open],.appearance-controls details[open]');
+  if(event.key==='Escape'&&menu?.contains(event.target)&&!event.defaultPrevented&&!document.querySelector('dialog[open]')){
+    event.preventDefault();menu.open=false;menu.querySelector('summary').focus();
+  }
+});
 
 function renderDashboard() {
-  window.updateDashboard({traffic:trafficData,stats:statsAvailable?statsData:null,status:statusAvailable?statusCache:null,error:trafficError});
+  window.updateDashboard({traffic:trafficData,history:trafficHistory,memoryHistory,memoryHistoryError,range:trafficRange,refreshSeconds,stats:statsAvailable?statsData:null,status:statusAvailable?statusCache:null,error:trafficError,recentError:trafficRecentError,memory:memoryData,memoryError});
 }
+async function refreshMemory() {
+  if ($('#dashboard').hidden || memoryInFlight) return;
+  memoryInFlight=true;
+  const sequence=++memorySequence;
+  try {
+    const data=await api('/api/memory/live');
+    if(sequence===memorySequence&&!$('#dashboard').hidden){memoryData=data;memoryError=null;renderDashboard();}
+  } catch(error) {
+    if(sequence===memorySequence&&!$('#dashboard').hidden){memoryData=null;memoryError=error.message;renderDashboard();}
+  } finally {
+    memoryInFlight=false;
+  }
+}
+
 async function refreshTraffic() {
   if ($('#dashboard').hidden) return;
   if (trafficInFlight) { trafficPending=true; return; }
   trafficInFlight=true; trafficPending=false;
-  const sequence=++trafficGeneration, minutes=trafficMinutes;
+  const sequence=++trafficGeneration, range=trafficRange;
   try {
-    const data=await api(`/api/traffic?minutes=${minutes}`);
-    if(sequence===trafficGeneration&&minutes===trafficMinutes&&!$('#dashboard').hidden){trafficData=data;trafficError=null;renderDashboard();}
-  } catch(error) {
-    if(sequence===trafficGeneration&&minutes===trafficMinutes&&!$('#dashboard').hidden){trafficError=error.message;renderDashboard();}
+    const [recent,history,memory]=await Promise.allSettled([api('/api/traffic?minutes=15'),api(`/api/traffic/history?range=${range}`),api(`/api/memory/history?range=${range}`)]);
+    if(sequence===trafficGeneration&&range===trafficRange&&!$('#dashboard').hidden){
+      trafficRecentError=recent.status==='rejected'?recent.reason.message:null;
+      trafficError=history.status==='rejected'?history.reason.message:null;
+      memoryHistoryError=memory.status==='rejected'?memory.reason.message:null;
+      if(recent.status==='fulfilled')trafficData=recent.value;
+      if(history.status==='fulfilled')trafficHistory=history.value;
+      if(memory.status==='fulfilled')memoryHistory=memory.value;
+      renderDashboard();
+    }
   } finally {
     trafficInFlight=false;
     if(trafficPending&&!$('#dashboard').hidden)refreshTraffic();
   }
 }
-document.addEventListener('dashboard:window',event=>{
-  if(![15,60].includes(event.detail?.minutes))return;
-  if(trafficMinutes!==event.detail.minutes){trafficMinutes=event.detail.minutes;trafficGeneration++;trafficPending=true;trafficData=null;trafficError=null;renderDashboard();}
+document.addEventListener('dashboard:range',event=>{
+  if(!['1h','24h','7d','30d','all'].includes(event.detail?.range))return;
+  if(trafficRange!==event.detail.range){trafficRange=event.detail.range;localStorage.setItem('basal-ui.dashboard-range',trafficRange);trafficGeneration++;trafficPending=true;trafficHistory=null;memoryHistory=null;trafficError=null;memoryHistoryError=null;renderDashboard();}
   refreshTraffic();
 });
+document.addEventListener('dashboard:refresh',event=>{
+  if(![1,2,5,15,30].includes(event.detail?.seconds))return;
+  refreshSeconds=event.detail.seconds;localStorage.setItem('basal-ui.dashboard-refresh',String(refreshSeconds));
+  scheduleStatusPoll();
+  renderDashboard();
+});
+function statusPollDelay() {
+  if(!$('#dashboard').hidden)return refreshSeconds*1000;
+  if(!$('#manager').hidden)return 1000;
+  const status=statusCache||{}, models=status.models||[];
+  const busy=models.some(model=>['starting','downloading'].includes(model.state));
+  const active=busy||Object.keys(status.downloads||{}).length>0||Object.values(status.jobs||{}).some(job=>job.running)||models.some(answering);
+  return active?1000:5000;
+}
+function scheduleStatusPoll() {
+  clearTimeout(pollTimer);
+  pollTimer=setTimeout(refreshStatus,statusPollDelay());
+}
+let statusRefresh=null;
 async function refreshStatus() {
+  if(statusRefresh){await statusRefresh;return refreshStatus();}
   const sequence = ++statusSequence;
-  try {
-    const status = await api('/api/status');
-    if (sequence === statusSequence) { statusFailureNotified=false; renderStatus(status); if (serveData) renderServeStatus(status); if(!$('#dashboard').hidden)refreshTraffic(); }
-  } catch(e) {
-    if (sequence === statusSequence) { statusAvailable=false; $('#footerState').textContent=t('Unavailable'); $('#footerDot').className='status-dot error'; if(!statusFailureNotified){showStatusError(e.message);statusFailureNotified=true;} trafficError=e.message; trafficData=null; trafficGeneration++; trafficPending=false; renderDashboard(); clearTimeout(pollTimer); pollTimer=setTimeout(refreshStatus,5000); }
-  }
+  const request=(async()=>{
+    try {
+      const status = await api('/api/status');
+      if (sequence === statusSequence) { statusFailureNotified=false; renderStatus(status); if (serveData) renderServeStatus(status); if(!$('#dashboard').hidden)refreshTraffic(); }
+    } catch(e) {
+      if (sequence === statusSequence) { if(statusAvailable){statusAvailable=false;rerenderFilters();renderDiskModels();renderModelLoader();} $('#footerState').textContent=t('Unavailable'); $('#footerDot').className='status-dot error'; if(!statusFailureNotified){showStatusError(e.message);statusFailureNotified=true;} trafficError=e.message; trafficData=null; trafficGeneration++; trafficPending=false; renderDashboard(); if(!$('#dashboard').hidden)refreshTraffic(); scheduleStatusPoll(); }
+    }
+  })();
+  statusRefresh=request;
+  try{await request;}finally{if(statusRefresh===request)statusRefresh=null;}
+  if (!$('#dashboard').hidden) refreshMemory();
 }
 async function loadExamples() {
   try {
@@ -735,7 +847,7 @@ const qField=(label,input,help='',cls='')=>{const id=`question-field-${++questio
 const qNum=(f,v,attrs='')=>`<input class="input" type="number" data-f="${f}" aria-label="${esc(t(f.replaceAll('_',' ')))}" value="${esc(v??'')}" ${attrs}>`;
 const qText=(f,v,ph='')=>`<input class="input" type="text" data-f="${f}" aria-label="${esc(t(f.replaceAll('_',' ')))}" value="${esc(v??'')}" placeholder="${esc(t(ph))}">`;
 const qArea=(f,v,ph='',cls='')=>`<textarea class="textarea${cls?` ${cls}`:''}" data-f="${f}" aria-label="${esc(t(f.replaceAll('_',' ')))}" placeholder="${esc(cls==='json'?ph:t(ph))}">${esc(v??'')}</textarea>`;
-const qSwitch=(f,v,label,cls='')=>`<label class="qf-switch${cls?` ${cls}`:''}"><input class="switch" type="checkbox" role="switch" data-f="${f}"${v?' checked aria-checked="true"':' aria-checked="false"'}> ${t(label)}</label>`;
+const qSwitch=(f,v,label,cls='')=>`<label class="qf-switch${cls?` ${cls}`:''}"><input class="switch" type="checkbox" role="switch" aria-checked="${String(Boolean(v))}" data-f="${f}"${v?' checked':''}> ${t(label)}</label>`;
 const qSelect=(f,options,v)=>`<select class="select" data-f="${f}" aria-label="${esc(t(f.replaceAll('_',' ')))}">${options.map(([value,label])=>`<option value="${esc(value)}"${String(value)===String(v??'')?' selected':''}>${esc(t(label))}</option>`).join('')}</select>`;
 // the set options of multi, multi-label classify and multi tool; constraints: fallback and exclusive keys (multi and
 // tool only: classify takes objective, threshold, min and max)
@@ -767,7 +879,7 @@ function renderTypeFields(card, type, q) {
     const extra=q.extra??(q.multi?[]:TOOL_EXTRAS);
     html=qField('Tools (JSON array)',qArea('tools',q.tools?JSON.stringify(q.tools,null,2):'','[{"name": "get_weather", "description": "…", "inputSchema": {"type": "object", "properties": {"city": {"type": "string"}}}}]','json'),'OpenAI function, OpenAI Responses, MCP tools/list or Anthropic definitions.')
       +`<button type="button" class="mcp-open">${t('Import or refresh MCP tools')}</button>`
-      +`<div class="qf"><span class="qf-label">${t('Other options')}</span><div class="controls">${TOOL_EXTRAS.map(x=>`<label><input class="switch" type="checkbox" role="switch" data-extra="${x}"${extra.includes(x)?' checked aria-checked="true"':' aria-checked="false"'}> ${t(x)}</label>`).join('')}</div></div>`
+      +`<div class="qf"><span class="qf-label">${t('Other options')}</span><div class="controls">${TOOL_EXTRAS.map(x=>`<label><input class="switch" type="checkbox" role="switch" aria-checked="${String(extra.includes(x))}" data-extra="${x}"${extra.includes(x)?' checked':''}> ${t(x)}</label>`).join('')}</div></div>`
       +`<div class="qf-row">${qField('Rank',qNum('rank',q.rank,'min="1" step="1" placeholder="off"'),'also the k most probable options')}${qField('Description chars',qNum('description_chars',q.description_chars,'min="0" step="1" placeholder="300"'),'0 = no cap')}</div>`+qSwitch('multi',q.multi,'Several tools (multi)')
       +`<div class="multi-tool-only">${setFields(q)}<small class="muted">${t('The other options (answer directly, ask the user, none) are always exclusive.')}</small></div>`;
   }
@@ -1243,7 +1355,7 @@ function setRequest(req, names=[], replay=false) {  // names: file names of req.
   fetchInfo=null; replayLocked=replay; renderFetchProvenance();
   clearSelectedMedia();
   const preserveJson=()=>{
-    $('#editJsonToggle').checked=true;$('#editJsonArea').hidden=false;$('#builder').hidden=true;
+    setChecked($('#editJsonToggle'),true);$('#editJsonArea').hidden=false;$('#builder').hidden=true;
     $('#requestJson').value=JSON.stringify(req,null,2);
     renderStateEstimate();
     showMediaError(t('This request contains fields or values the Playground builder cannot edit. It remains in Edit JSON mode.'));
@@ -1275,7 +1387,7 @@ function setRequest(req, names=[], replay=false) {  // names: file names of req.
     return preserveJson();
   }
   selectedMedia=restored;renderSelectedMedia();
-  $('#editJsonToggle').checked=false;$('#editJsonArea').hidden=true;$('#builder').hidden=false;showMediaError();
+  setChecked($('#editJsonToggle'),false);$('#editJsonArea').hidden=true;$('#builder').hidden=false;showMediaError();
   if(req.model&&[...$('#playgroundModel').options].some(o=>o.value===req.model)){
     selectedModel=req.model;localStorage.setItem('basal-ui.model',selectedModel);$('#playgroundModel').value=selectedModel;
     const model=readyModels().find(m=>m.id===selectedModel);setPlaygroundMedia(model?.media||[]);setPlaygroundExperimental(model);
@@ -1321,7 +1433,7 @@ function restorePlaygroundLanguageDraft(){
   sessionStorage.removeItem(PLAYGROUND_DRAFT);
   try{
     const draft=JSON.parse(saved);
-    if(draft.json){$('#editJsonToggle').checked=true;$('#editJsonArea').hidden=false;$('#builder').hidden=true;$('#requestJson').value=draft.text;try{const request=JSON.parse(draft.text);sourceUrl=typeof request?.source_url==='string'?request.source_url:null;}catch{sourceUrl=null;}replayLocked=Boolean(draft.replayLocked);}
+    if(draft.json){setChecked($('#editJsonToggle'),true);$('#editJsonArea').hidden=false;$('#builder').hidden=true;$('#requestJson').value=draft.text;try{const request=JSON.parse(draft.text);sourceUrl=typeof request?.source_url==='string'?request.source_url:null;}catch{sourceUrl=null;}replayLocked=Boolean(draft.replayLocked);}
     else if(draft.request){
       setRequest(draft.request,[],Boolean(draft.replayLocked));
       const cards=[...document.querySelectorAll('#questions .question')];
@@ -1336,7 +1448,7 @@ function restorePlaygroundLanguageDraft(){
         const controls=[...card.querySelectorAll('input,select,textarea')].filter(el=>!el.closest('.choice-editor'));
         (draft.controls?.[i]||[]).forEach((value,j)=>{
           const el=controls[j];if(!el)return;
-          if('checked' in value)el.checked=value.checked;else el.value=value.value;
+          if('checked' in value){if(el.getAttribute('role')==='switch')setChecked(el,value.checked);else el.checked=value.checked;}else el.value=value.value;
         });
         $('.q-name',card).value=draft.names?.[i]??$('.q-name',card).value;
         updateCardVisibility(card);
@@ -1372,10 +1484,10 @@ function decisionBase(answer,q) {
 function certificateGap(answer, entry) {
   if(entry?.kind==='comparison')return t('Comparison confidence is not calibrated');
   if(answer.calibrated===false)return t('this Cascade answer is not calibrated');
-  if(entry?.calibration_warning)return `calibration warning: ${entry.calibration_warning}`;
+  if(entry?.calibration_warning)return t('calibration warning: {warning}',{warning:entry.calibration_warning});
   if(answer.calibration==='text')return t('the thresholds are certified on text decisions, not on media');
   if(answer.calibration==='unvalidated')return t(answer.type==='act'?'the calibration is not validated for this question shape':'the calibration was fitted on other option orders');
-  if(answer.calibration!=null&&answer.calibration!=='validated')return `calibration: ${answer.calibration}`;
+  if(answer.calibration!=null&&answer.calibration!=='validated')return t('calibration: {value}',{value:answer.calibration});
   if(entry?.attached_uncalibrated)return t('no active certified thresholds for this Attached model');
   if(uncalibrated(entry))return t('the probabilities are not calibrated');
   return null;
@@ -1567,10 +1679,10 @@ function renderResults(data, request, mediaSnapshot=selectedMedia, evidenceStamp
   }
   const spans=typeof request.state==='string'?sourceSpans(answers,request):[];
   const u=data?.usage, mediaUsage=u?.media;
-  const mediaSummary=mediaUsage?` · ${t('Media')}: ${mediaUsage.images??0} ${t('images')}, ${mediaUsage.audio??0} ${t('audio')}, ${mediaUsage.media_tokens??0} ${t('tokens')}`:'';
-  const thinkUsage=u?.think_questions!=null?` · ${t('Thought on')}: ${u.think_questions} · ${t('Output tokens')}: ${u.output_tokens??0}`:'';
+  const mediaSummary=mediaUsage?` · ${t('Media')}: ${esc(mediaUsage.images??0)} ${t('images')}, ${esc(mediaUsage.audio??0)} ${t('audio')}, ${esc(mediaUsage.media_tokens??0)} ${t('tokens')}`:'';
+  const thinkUsage=u?.think_questions!=null?` · ${t('Thought on')}: ${esc(u.think_questions)} · ${t('Output tokens')}: ${esc(u.output_tokens??0)}`:'';
   const extraUsage=[['branches',u?.branches],['second_order_branches',u?.second_order_branches],['lane',u?.lane]].filter(([,v])=>v!=null).map(([k,v])=>`${k}: ${esc(v)}`).join(' · ');
-  const usage=u?`<div class="answer-meta">${t('Latency')}: ${u.latency_ms??'—'} ms · ${t('Input tokens')}: ${u.input_tokens??'—'} · ${t('Questions')}: ${u.questions??'—'}${extraUsage?` · ${extraUsage}`:''}${mediaSummary}${thinkUsage}</div>`:'';
+  const usage=u?`<div class="answer-meta">${t('Latency')}: ${esc(u.latency_ms??'—')} ms · ${t('Input tokens')}: ${esc(u.input_tokens??'—')} · ${t('Questions')}: ${esc(u.questions??'—')}${extraUsage?` · ${extraUsage}`:''}${mediaSummary}${thinkUsage}</div>`:'';
   const meter=u&&entry?.context?`<div class="answer-meta">${t('Longest prompt')} ${esc(u.longest_prompt_tokens??'—')} / ${esc(entry.context.limit??'—')} ${t('tokens')} · ${t('policy')} ${esc(entry.context.overflow)}</div>`:'';
   const inspectReason=inspectBlockedReason(request.model);
   $('#results').innerHTML=`<div class="section-head"><strong>${esc(request.model||'')}</strong>${html&&!request.media&&entry?.kind!=='cascade'?(inspectReason?`<span class="reason">${esc(inspectReason)}</span>`:`<button type="button" id="inspectDecision">${t('Inspect this decision')}</button>`):''}</div>`+resultBanners(entry,u)+(html ? usage+meter+html+(spans.length?renderSource(request.state,spans):'')+imageSources(answers,request,mediaSnapshot) : `<div class="empty">${t('No answers returned.')}</div>`);
@@ -1609,7 +1721,7 @@ async function sendDecision() {
     const invalid=[...document.querySelectorAll('.question')].filter(card=>card._error);
     if(invalid.length){showDecideError(invalid.map(card=>`${$('.q-name',card).value||t('question')}: ${card._error}`).join('\n'));return;}
   }
-  const limitError=toolBudgetError(request, selectedModel); if(limitError){showDecideError(limitError);return;}
+  const limitError=window.BasalUI.toolBudgetError(request, selectedModel); if(limitError){showDecideError(limitError);return;}
   request.model=selectedModel;
   const unsupported=[...new Set((Array.isArray(request.media)?request.media:[]).map(m=>m?.type))].filter(k=>['image','audio'].includes(k)&&!loadedMedia.includes(k));
   if(unsupported.length){showDecideError(t('{model} does not take {media}. Remove the media, or load a basal-omni model with "Load with media" and select it.',{model:shortName(selectedModel||t('This model')),media:mediaTitle(unsupported)}));return;}
@@ -1619,7 +1731,7 @@ async function sendDecision() {
   $('#sendButton').disabled=true;
   const mediaSnapshot=(Array.isArray(request.media)?request.media:[]).map(media=>{const item=selectedMedia.find(current=>current.data===media?.data);return item?{kind:item.kind,data:item.data,file:item.file,elements:item.elements}:null;});
   const evidenceStamp=modelEvidenceStamp(request.model);
-  try { const response=await api('/api/decide',{method:'POST',body:JSON.stringify(request)}); renderResults(response,request,mediaSnapshot,evidenceStamp); }
+  try { const response=await withPending('decision',()=>api('/api/decide',{method:'POST',body:JSON.stringify(request)})); renderResults(response,request,mediaSnapshot,evidenceStamp); }
   catch(e) {
     if(e.status===422&&!jsonMode)showQuestionErrors(String(e.detail||''),request);
     showDecideError(e.message);
@@ -1628,7 +1740,6 @@ async function sendDecision() {
 }
 $('#refreshModels').addEventListener('click',()=>loadModels(true));
 $('#recommendationBackend').onchange=event=>{recommendationBackend=event.target.value;loadModels();};
-$('#downloadedToggle').addEventListener('change',rerenderFilters);
 $('#saveModelsDir').addEventListener('click',()=>saveModelsDir($('#modelsDir').value));
 $('#defaultModelsDir').addEventListener('click',()=>saveModelsDir(null));
 let catalogData=null;
@@ -1636,7 +1747,16 @@ const originalRenderModels=renderModels;
 renderModels=function(data){catalogData=data; originalRenderModels(data);};
 function rerenderFilters(){if(catalogData&&catalogData.recommendation_backend===recommendationBackend) originalRenderModels(catalogData);}
 $('#olderToggle').addEventListener('change',rerenderFilters);
-$('#notRunnableToggle').addEventListener('change',rerenderFilters);
+['modelSearch','modelDownloadFilter','modelLoadFilter','modelCompatibilityFilter','modelRunAvailabilityFilter','modelFitFilter'].forEach(id=>{$(`#${id}`).addEventListener(id==='modelSearch'?'input':'change',rerenderFilters);});
+function clearModelFilters(){
+  $('#modelSearch').value=''; $('#modelDownloadFilter').value=''; $('#modelLoadFilter').value='';
+  $('#modelCompatibilityFilter').value=''; $('#modelRunAvailabilityFilter').value='available'; $('#modelFitFilter').value='';
+  setChecked($('#olderToggle'),false);
+  backendModelFilter=null; $('#backendModelFilterNotice').hidden=true;
+  rerenderFilters(); $('#modelSearch').focus();
+}
+$('#clearModelFilters').addEventListener('click',clearModelFilters);
+document.addEventListener('click',event=>{if(event.target.closest('[data-clear-model-filters]'))clearModelFilters();});
 $('#addQuestion').addEventListener('click',()=>addQuestion());
 $('#stateInput').addEventListener('input',()=>{if(!applyingFetch)$('#stateInput')._requestState=undefined;syncRequest();});
 $('#editJsonToggle').addEventListener('change',()=>{
@@ -1647,8 +1767,8 @@ $('#editJsonToggle').addEventListener('change',()=>{
   else{
     let request;
     try{request=JSON.parse($('#requestJson').value);}
-    catch(e){showMediaError(t('Invalid request JSON: {message}',{message:e.message}));$('#editJsonToggle').checked=true;return;}
-    if(!request||typeof request!=='object'||Array.isArray(request)){showMediaError(t('request JSON must be an object'));$('#editJsonToggle').checked=true;return;}
+    catch(e){showMediaError(t('Invalid request JSON: {message}',{message:e.message}));setChecked($('#editJsonToggle'),true);return;}
+    if(!request||typeof request!=='object'||Array.isArray(request)){showMediaError(t('request JSON must be an object'));setChecked($('#editJsonToggle'),true);return;}
     showMediaError();
     const meta=elementPresetData(),media=Array.isArray(request.media)?request.media:[];
     const names=media.map(item=>selectedMedia.find(current=>current.data===item?.data)?.file.name);
@@ -1669,9 +1789,9 @@ $('#mediaLightbox').addEventListener('click',e=>{if(e.target===$('#mediaLightbox
 window.addEventListener('beforeunload',()=>{cancelRecording();selectedMedia.forEach(item=>URL.revokeObjectURL(item.url));});
 addQuestion();
 $('#sendButton').addEventListener('click',sendDecision);
-function connectionEndpoint() {
+function connectionEndpoint(useActive=true) {
   const settings=serveData.settings, serving=statusCache?.serving;
-  if (serving?.url) return serving.url;
+  if (useActive&&serving?.url) return serving.url;
   const host=settings.host==='0.0.0.0'?(serveData.lan_ip||location.hostname):'127.0.0.1';
   return `http://${host}:${settings.port}`;
 }
@@ -1715,22 +1835,28 @@ decision = client.decisions.create(
       model: hosted_vllm/${name}
       api_base: ${endpoint}
       api_key: ${key||'local'}`,
-    mcp:mcpHttp,
   };
   $('#connectCurl').textContent=snippets.curl;
   $('#connectPython').textContent=snippets.python;
   $('#connectTypesafe').textContent=snippets.typesafe;
   $('#connectOpenai').textContent=snippets.openai;
   $('#connectLitellm').textContent=snippets.litellm;
-  $('#connectMcp').textContent=snippets.mcp;
-  $('#mcpConnectHint').hidden=Boolean(mcpHttp);
-  $('#copyServeConnect').disabled=connectTab==='mcp'&&!mcpHttp;
+  $('#connectMcp').textContent=mcpHttp;
+  $('#mcpEndpoint').textContent=mcpHttp?`${endpoint}/mcp`:t('Saved MCP URL (pending until MCP is enabled and the server is restarted): {url}',{url:`${connectionEndpoint(false)}/mcp`});
+  $('#mcpAvailability').textContent=serveData.mcp_available?t('The optional MCP extra is installed.'):t('The optional MCP extra is missing.');
+  $('#mcpHint').textContent=serveData.mcp_available?t('Save MCP settings, then restart the API server to apply changes.'):t('Install MCP with uv sync --extra mcp from source, uv pip install "basal-ui[mcp]" in a venv, or uv tool install --with "basal-ui[mcp]" basal-ui; then restart basal-ui.');
+  $('#mcpClient').hidden=!serveData.mcp_available;
+  $('#mcpConnectHint').textContent=mcpHttp?'':t('Start the API server with MCP enabled to use this example.');
+  $('#mcpConnectHint').hidden=!serveData.mcp_available||Boolean(mcpHttp);
+  $('#copyMcpConnect').disabled=!mcpHttp;
+  $('#copyServeConnect').disabled=false;
   $('#runningServerNote').hidden=!statusCache?.serving?.restart_required;
   $('#connectTabs').querySelectorAll('[data-connect]').forEach(tab=>{
     const active=tab.dataset.connect===connectTab;
-    tab.classList.toggle('active',active); tab.setAttribute('aria-selected',String(active));
+    tab.classList.toggle('active',active); tab.setAttribute('aria-selected',String(active));tab.tabIndex=active?0:-1;
+    const panel=document.querySelector(`[data-connect-panel="${tab.dataset.connect}"]`);
+    if(panel){panel.id=`connectPanel${tab.dataset.connect[0].toUpperCase()}${tab.dataset.connect.slice(1)}`;panel.setAttribute('role','tabpanel');panel.setAttribute('aria-labelledby',tab.id||`connectTab${tab.dataset.connect[0].toUpperCase()}${tab.dataset.connect.slice(1)}`);panel.tabIndex=0;panel.hidden=!active;tab.id||= `connectTab${tab.dataset.connect[0].toUpperCase()}${tab.dataset.connect.slice(1)}`;tab.setAttribute('aria-controls',panel.id);}
   });
-  document.querySelectorAll('[data-connect-panel]').forEach(panel=>{panel.hidden=panel.dataset.connectPanel!==connectTab;});
   window.RequestCode.connectionChanged();
 }
 
@@ -1753,8 +1879,8 @@ async function loadServe(){
     $('#serveMaxLen').value=s.max_len; $('#serveCors').value=s.cors_origins.join('\n'); $('#serveLog').value=s.log_decisions;
     setChecked($('#serveMcp'),s.mcp); $('#serveMcp').disabled=!serveData.mcp_available; $('#mcpHint').textContent=serveData.mcp_hint||'';
     setChecked($('#autoLoad'),serveData.auto_load); serveHost=s.host;
-    $('#serveLoopback').classList.toggle('active',serveHost==='127.0.0.1');
-    $('#serveLan').classList.toggle('active',serveHost==='0.0.0.0');
+    $('#serveLoopback').classList.toggle('active',serveHost==='127.0.0.1');$('#serveLoopback').setAttribute('aria-pressed',String(serveHost==='127.0.0.1'));
+    $('#serveLan').classList.toggle('active',serveHost==='0.0.0.0');$('#serveLan').setAttribute('aria-pressed',String(serveHost==='0.0.0.0'));
     $('#serveWarning').hidden=s.host!=='0.0.0.0'||s.require_key;
     renderServeStatus(statusCache);
     $('#serveKeys').innerHTML=serveData.keys.map(k=>`<div class="disk-row"><span class="disk-info">${esc(k.name)} · ${esc(k.prefix)} · ${t('created')} ${esc(new Date(k.created*1000).toLocaleString())} · ${t('last used')} ${k.last_used?esc(new Date(k.last_used*1000).toLocaleString()):t('never')}</span><button type="button" data-revoke="${esc(k.name)}">${t('Revoke')}</button></div>`).join('')||`<p class="muted">${t('No API keys created.')}</p>`;
@@ -1769,10 +1895,17 @@ async function loadServe(){
   }catch(error){showServeError(error.message);}
 }
 function showServeError(message) { $('#serveError').textContent=message; $('#serveError').hidden=!message; }
-$('#serveLoopback').onclick=()=>{serveHost='127.0.0.1';$('#serveWarning').hidden=true;$('#serveLoopback').classList.add('active');$('#serveLan').classList.remove('active');};
-$('#serveLan').onclick=()=>{serveHost='0.0.0.0';$('#serveWarning').hidden=$('#serveRequireKey').checked;$('#serveLan').classList.add('active');$('#serveLoopback').classList.remove('active');};
+$('#serveLoopback').onclick=()=>{serveHost='127.0.0.1';$('#serveWarning').hidden=true;$('#serveLoopback').classList.add('active');$('#serveLoopback').setAttribute('aria-pressed','true');$('#serveLan').classList.remove('active');$('#serveLan').setAttribute('aria-pressed','false');};
+$('#serveLan').onclick=()=>{serveHost='0.0.0.0';$('#serveWarning').hidden=$('#serveRequireKey').checked;$('#serveLan').classList.add('active');$('#serveLan').setAttribute('aria-pressed','true');$('#serveLoopback').classList.remove('active');$('#serveLoopback').setAttribute('aria-pressed','false');};
+$('#serveLoopback').setAttribute('aria-pressed','true');$('#serveLan').setAttribute('aria-pressed','false');
 $('#serveRequireKey').addEventListener('change',()=>{$('#serveWarning').hidden=serveHost!=='0.0.0.0'||$('#serveRequireKey').checked;if(serveData)renderConnect();});
 $('#connectTabs').querySelectorAll('[data-connect]').forEach(button=>button.addEventListener('click',()=>{connectTab=button.dataset.connect;renderConnect();}));
+$('#connectTabs').addEventListener('keydown',event=>{const tabs=[...$('#connectTabs').querySelectorAll('[data-connect]')],current=tabs.indexOf(event.target);if(current<0)return;let next;if(event.key==='ArrowRight')next=(current+1)%tabs.length;else if(event.key==='ArrowLeft')next=(current-1+tabs.length)%tabs.length;else if(event.key==='Home')next=0;else if(event.key==='End')next=tabs.length-1;else return;event.preventDefault();connectTab=tabs[next].dataset.connect;renderConnect();tabs[next].focus();});
+$('#connectTabs').querySelectorAll('[data-connect]').forEach(tab=>{
+  const suffix=tab.dataset.connect[0].toUpperCase()+tab.dataset.connect.slice(1),panel=document.querySelector(`[data-connect-panel="${tab.dataset.connect}"]`),active=tab.dataset.connect===connectTab;
+  tab.id=`connectTab${suffix}`;tab.tabIndex=active?0:-1;tab.setAttribute('aria-selected',String(active));
+  if(panel){panel.id=`connectPanel${suffix}`;panel.setAttribute('role','tabpanel');panel.setAttribute('aria-labelledby',tab.id);panel.tabIndex=0;panel.hidden=!active;tab.setAttribute('aria-controls',panel.id);}
+});
 $('#saveServe').onclick=async()=>{
   try{
     await api('/api/serve',{method:'PUT',body:JSON.stringify({
@@ -1803,23 +1936,43 @@ async function copyText(text, success=t('Copied to clipboard')) {
     try { area.select(); copied=document.execCommand('copy'); }
     catch {}
     finally { area.remove(); }
-    if(!copied) { toast(t('Copy failed — select the text and copy manually'),'error'); return; }
+    if(!copied) { toast(t('Copy failed — select the text and copy manually'),'error'); return false; }
   }
   toast(success);
+  return true;
 }
 $('#copyServeUrl').onclick=()=>copyText(connectionEndpoint(),t('Endpoint copied'));
 $('#copyServeConnect').onclick=()=>copyText($(`[data-connect-panel="${connectTab}"] code`).textContent,t('Snippet copied'));
+$('#copyMcpConnect').onclick=()=>copyText($('#connectMcp').textContent,t('Snippet copied'));
 // Several models: status rows, memory bar, statistics, benchmarks, History and Logs views.
 let statsData={models:{},benchmarks:{}}, statsSignature='', benchSignature='', benchRunning=false;
 let historyAfter=null, historyBefore=null, historySource='', historyTimer=null, historyDebounce=null, historyRows=new Map(), historyBrowsingOlder=false;
-const historyOpen=new Map(), HISTORY_LIVE_MAX=500;  // rows the live History view keeps while it polls
-let logSource='basal-ui', logAfter=0, logGeneration=null, logTimer=null, shownHash=null;
+let logSource='basal-ui', logAfter=0, logGeneration=null, logTimer=null, logSequence=0, shownHash=null;
+const HISTORY_LIVE_MAX=500;
+const historyOpen=new Map();
 const readyModels=()=>(statusCache?.models||[]).filter(m=>m.state==='ready');
 const pct=v=>v==null?'—':`${(Number(v)*100).toFixed(1)}%`;
 const num=(v,digits=1)=>v==null?'—':Number(v).toFixed(digits);
 const shortName=id=>String(id).split('/').pop();
 const clock=ts=>new Date(ts*1000).toLocaleTimeString([], {hour12:false});
-async function act(fn){try{await fn();}catch(e){toast(e.message,'error');}}
+let pendingActions=0, pendingDecisions=0, initialLoading=false;
+function setPendingStatus(text=''){const status=$('#pendingStatus');if(status.textContent!==text)status.textContent=text;}
+function updatePendingStatus(){
+  const status=$('#pendingStatus'),activeDialog=document.activeElement?.closest('dialog[open]');
+  const dialog=pendingActions?activeDialog||document.querySelector('dialog[open]'):null;
+  setPendingStatus(pendingDecisions?t('Sending a Decision…'):pendingActions?t('Working…'):initialLoading?t('Loading basal-ui…'):'');
+  if(dialog){if(status.parentElement!==dialog)dialog.prepend(status);status.classList.add('in-dialog');}
+  else if(status.parentElement!==$('#main-content')){$('#main-content').prepend(status);status.classList.remove('in-dialog');}
+}
+async function withPending(action,fn){
+  pendingActions++;
+  if(action==='decision')pendingDecisions++;
+  updatePendingStatus();
+  try{return await fn();}finally{pendingActions--;if(action==='decision')pendingDecisions--;updatePendingStatus();}
+}
+async function act(fn){try{await withPending('',fn);}catch(e){toast(e.message,'error');}}
+document.addEventListener('focusin',event=>{if(pendingActions&&event.target.closest('dialog[open]'))updatePendingStatus();});
+document.addEventListener('close',()=>{if(pendingActions)updatePendingStatus();},true);
 
 function comparisonBadge(){return `<details class="comparison-badge"><summary class="badge">${t('Comparison')}</summary><p>${t('External model for comparison; confidence is not calibrated.')}</p></details>`;}
 let decisionServerSignature='';
@@ -1838,13 +1991,16 @@ function renderDecisionServers(status){
 let decisionConsentHost='';
 function decisionServerConsent(){
   let host='';try{host=new URL($('#decisionServerUrl').value).hostname.toLowerCase().replace(/^\[|\]$/g,'');}catch{}
-  if(host!==decisionConsentHost)$('#decisionServerConsent').checked=false;
+  if(host!==decisionConsentHost)setChecked($('#decisionServerConsent'),false);
   decisionConsentHost=host;
   const local=host==='localhost'||host==='::1'||/^127(?:\.\d{1,3}){3}$/.test(host);
   $('#decisionServerConsentField').hidden=!host||local;
   $('#decisionServerConsentText').textContent=t('I consent to sending request data and attachments to {host}',{host});
 }
 $('#decisionServerUrl').addEventListener('input',decisionServerConsent);
+$('#decisionServerForm').addEventListener('keydown',event=>{
+  if(event.key==='Enter'&&event.target.matches('input[type="checkbox"]'))event.preventDefault();
+});
 $('#decisionServerForm').addEventListener('submit',async event=>{
   event.preventDefault();const error=$('#decisionServerError');error.hidden=true;
   const button=$('#addDecisionServer');let added=false;button.disabled=true;
@@ -1862,7 +2018,7 @@ function renderManagerSummary() {
 }
 let lastAttachedJobRefresh=null, attachedStatusSignature='';
 function renderStatus(s) {
-  const oldFeatures=JSON.stringify(statusCache?.features); statusAvailable=true; statusCache=s;
+  const recovered=!statusAvailable, oldFeatures=JSON.stringify(statusCache?.features); statusAvailable=true; statusCache=s;
   if(oldFeatures!==JSON.stringify(s.features))document.querySelectorAll('.question').forEach(card=>{renderSharedFields(card);updateCardVisibility(card);});
   invalidateModelEvidence($('#results'));DecisionTools.invalidateModelEvidence();
   const attachJob=s.jobs?.attach;
@@ -1886,7 +2042,8 @@ function renderStatus(s) {
   const finished=[...previousDownloads].some(repo=>!repos.has(repo)); previousDownloads=repos;
   const signature=JSON.stringify([models.map(m=>[m.id,m.state,m.options]),downloads,s.idle_unloads||{}]);
   const calibrationStatus=JSON.stringify(models.filter(m=>m.id===$('#calibrationModel').value).map(m=>[m.id,m.state,m.options]));
-  if(finished)loadModels(); else if(signature!==rowsSignature)rerenderFilters();  // loaded chips and download progress in the model lists
+  if((recovered||signature!==rowsSignature)&&!finished)rerenderFilters();  // loaded chips and download progress in the model lists
+  if(finished)loadModels();  // refresh catalog before rendering downloaded-state filters
   if(calibrationStatus!==lastCalibrationStatus&&$('#calibrationModel').value)loadCalibrations();
   lastCalibrationStatus=calibrationStatus;
   rowsSignature=signature;
@@ -1918,10 +2075,8 @@ function renderStatus(s) {
   renderInspectState(s.inspect,s.jobs?.inspect);
   if(serveData)renderServeStatus(s);
   loadStats();
-  const jobsRunning=Object.values(s.jobs||{}).some(j=>j.running);
-  // Keep the existing status poll responsive while the Dashboard or Model manager is visible.
   document.dispatchEvent(new CustomEvent('app:status',{detail:s}));
-  clearTimeout(pollTimer); pollTimer=setTimeout(refreshStatus,busy||repos.size||jobsRunning||models.some(answering)||!$('#dashboard').hidden||!$('#manager').hidden?1000:5000);
+  scheduleStatusPoll();
 }
 function renderMemoryBar(memory, models) {
   const budget=Number(memory.budget_bytes)||0, reserve=Number(memory.reserve_bytes)||0, limit=Math.max(1,budget-reserve);
@@ -1956,19 +2111,53 @@ function renderInference(s) {
   const idle=last?t('Idle · last decision {ago} ago',{ago:ago(Date.now()/1000-last)}):t('Idle');
   $('#inferenceNow').innerHTML=rows.length?rows.join(''):`<div class="inference-row idle"><span class="status-dot"></span><span class="muted">${esc(idle)}</span></div>`;
 }
+function sameLoadedRowShape(current,next){
+  if(current.nodeType!==next.nodeType)return false;
+  if(current.nodeType===Node.ELEMENT_NODE&&current.tagName!==next.tagName)return false;
+  const left=current.childNodes,right=next.childNodes;
+  if(left.length!==right.length)return false;
+  for(let index=0;index<left.length;index++)if(!sameLoadedRowShape(left[index],right[index]))return false;
+  return true;
+}
+function patchLoadedRow(current,next){
+  if(current.nodeType===Node.TEXT_NODE){if(current.nodeValue!==next.nodeValue)current.nodeValue=next.nodeValue;return;}
+  if(current.nodeType!==Node.ELEMENT_NODE)return;
+  for(let index=current.attributes.length-1;index>=0;index--){const attribute=current.attributes[index];if(attribute.name!=='data-reconcile-key'&&!(current.tagName==='DETAILS'&&attribute.name==='open')&&!next.hasAttribute(attribute.name))current.removeAttribute(attribute.name);}
+  for(const attribute of next.attributes)if(!(current.tagName==='DETAILS'&&attribute.name==='open')&&current.getAttribute(attribute.name)!==attribute.value)current.setAttribute(attribute.name,attribute.value);
+  for(let index=0;index<current.childNodes.length;index++)patchLoadedRow(current.childNodes[index],next.childNodes[index]);
+}
 function renderLoadedRows(models) {
-  if ($('#loadedModels').contains(document.activeElement)) return;
-  $('#loadedModels').innerHTML=models.length?models.map(m=>{
+  const active=document.activeElement, focused=active?.closest('#loadedModels [data-unload],#loadedModels [data-restart]');
+  const focusAction=focused?.hasAttribute('data-unload')?'unload':focused?'restart':null, focusId=focused?.dataset[focusAction]??null;
+  const rendered=document.createElement('div');
+  rendered.innerHTML=models.length?models.map(m=>{
     const stats=statsAvailable?statsData.models?.[m.id]:null, p=m.progress;
     const progress=p?`<div class="progress-wrap"><div class="progress"><span style="width:${p.total_bytes?Math.min(100,p.done_bytes/p.total_bytes*100):0}%"></span></div><small>${gb(p.done_bytes)} / ${gb(p.total_bytes)}</small></div>`:'';
-    const variant=modelData.find(x=>x.id===m.id), chips=`${m.kind==='comparison'?comparisonBadge():m.kind==='cascade'?'<span class="badge">'+t('Cascade')+'</span>':''}${m.mode?`<span class="chip">${esc(m.mode)}</span>`:''}${variant?.community?`<span class="chip">${t('community')}</span>`:''}${(m.media||[]).map(x=>`<span class="chip media">${esc(x)}</span>`).join('')}${['prompt_format','layout','orders','vllm_preset','adapter'].filter(k=>m.entry?.[k]!=null).map(k=>`<span class="chip">${esc(k)} ${esc(m.entry[k])}</span>`).join('')}${uncalibrated(modelEntry(m.id))?`<span class="badge fit-tight">${t('uncalibrated')}</span>`:''}${m.restart_required?`<span class="badge fit-tight">${t('Restart to apply')}</span>`:''}`;
+    const optionLabels={prompt_format:t('Prompt format'),layout:t('Layout'),orders:t('Option orders'),vllm_preset:t('vLLM preset'),adapter:t('Adapter')}, variant=modelData.find(x=>x.id===m.id), chips=`${m.kind==='comparison'?comparisonBadge():m.kind==='cascade'?'<span class="badge">'+t('Cascade')+'</span>':''}${m.mode?`<span class="chip">${esc(m.mode)}</span>`:''}${variant?.community?`<span class="chip">${t('community')}</span>`:''}${(m.media||[]).map(x=>`<span class="chip media">${esc(x)}</span>`).join('')}${['prompt_format','layout','orders','vllm_preset','adapter'].filter(k=>m.entry?.[k]!=null).map(k=>`<span class="chip">${esc(optionLabels[k])} ${esc(m.entry[k])}</span>`).join('')}${uncalibrated(modelEntry(m.id))?`<span class="badge fit-tight">${t('uncalibrated')}</span>`:''}${m.restart_required?`<span class="badge fit-tight">${t('Restart to apply')}</span>`:''}`;
     const health=m.health, load=m.kind==='comparison'?t('Decision server'):m.kind==='cascade'?t('router process'):health?.reachable===false?t('unreachable'):health?.reachable!==true?t('load unavailable'):health.running==null||health.queued==null?t('load counters unavailable'):health.running===0&&health.queued===0?t('idle'):`${health.running} ${t('running')} · ${health.queued} ${t('queued')}`;
-    const warning=[m.entry?.calibration_warning,m.calibration_origin_warning&&ts(m.calibration_origin_warning,m.calibration_origin_warning_code)].filter(Boolean).map(w=>`<div class="reason wide">${esc(w)}</div>`).join('');
-    const actions=m.kind==='comparison'?'':m.kind==='cascade'?`<a class="dashboard-link" href="#logs/${esc(encodeURIComponent(m.id))}">${t('Logs')}</a><button type="button" data-unload="${esc(m.id)}">${t('Stop cascade')}</button>`:`<button type="button" data-restart="${esc(m.id)}"${['ready','error'].includes(m.state)?'':' disabled'}>${t('Restart')}</button>${['ready','error'].includes(m.state)?optionsButton(m.id,m.media_requested,'restart'):''}<a class="dashboard-link" href="#logs/${esc(encodeURIComponent(m.id))}">${t('Logs')}</a><button type="button" data-unload="${esc(m.id)}">${t('Unload')}</button>`;
+    const warning=[m.entry?.calibration_warning?t('Calibration warning: {message}',{message:m.entry.calibration_warning}):null,m.calibration_origin_warning&&ts(m.calibration_origin_warning,m.calibration_origin_warning_code)].filter(Boolean).map(w=>`<div class="reason wide">${esc(w)}</div>`).join('');
+    const actions=m.kind==='comparison'?'':m.kind==='cascade'?`<a class="dashboard-link" href="#logs/${esc(encodeURIComponent(m.id))}">${t('Logs')}</a><button type="button" data-unload="${esc(m.id)}">${t('Stop cascade')}</button>`:`<button type="button" data-restart="${esc(m.id)}"${['ready','error'].includes(m.state)?'':' disabled'}>${t('Restart model')}</button>${['ready','error'].includes(m.state)?optionsButton(m.id,m.media_requested,'restart'):''}<a class="dashboard-link" href="#logs/${esc(encodeURIComponent(m.id))}">${t('Logs')}</a><button type="button" data-unload="${esc(m.id)}">${t('Unload')}</button>`;
     const optionChips=Object.entries(m.options||{}).filter(([k])=>k!=='mode').map(([k,v])=>`<span class="chip" title="${t('load option')}">${esc(v===true?k:v===false?t('no {option}',{option:k}):`${k} ${Array.isArray(v)?v.join('–'):v}`)}</span>`).join('');
-    return `<div class="model-row${m.kind==='comparison'?' comparison-model':''}"><div class="model-row-main"><span class="status-dot${m.state==='ready'?' ready':m.state==='error'?' error':''}${answering(m)?' active':''}"></span><span class="state-pill">${esc(t(m.state))}${answering(m)?` · ${esc(t("running"))}`:""}</span><strong>${esc(modelLabel(m))}</strong>${chips}${optionChips}${['comparison','cascade'].includes(m.kind)?'':`<button type="button" class="model-card-open" data-id="${esc(m.id)}" aria-label="${t('Model information')}">ⓘ</button>`}<span class="chip model-load">${esc(load)}</span></div><div class="muted model-row-meta">${m.kind==='comparison'?t('Reported server memory: {memory} (outside the basal budget)',{memory:m.reported_memory_bytes==null?t('Not reported'):gb(m.reported_memory_bytes)}):stats?t('{estimated} estimated → {resident} resident · {requests} · avg prob {prob}',{estimated:m.est_memory_bytes==null?t('unknown'):gb(m.est_memory_bytes),resident:m.rss_bytes==null?'—':gb(m.rss_bytes),requests:tp(stats.requests,'{n} requests','{n} requests'),prob:pct(stats.avg_best_prob)}):t('{estimated} estimated → {resident} resident',{estimated:m.est_memory_bytes==null?t('unknown'):gb(m.est_memory_bytes),resident:m.rss_bytes==null?'—':gb(m.rss_bytes)})}</div>${progress}${warning}${m.error?`<div class="reason">${esc(m.error)}</div>`:''}<div class="model-row-actions">${actions}</div></div>`;
+    return `<div class="model-row${m.kind==='comparison'?' comparison-model':''}"><div class="model-row-main"><span class="status-dot${m.state==='ready'?' ready':m.state==='error'?' error':''}${answering(m)?' active':''}"></span><span class="state-pill">${esc(t(m.state))}${answering(m)?` · ${esc(t("running"))}`:""}</span><strong>${esc(modelLabel(m))}</strong>${chips}${optionChips}${['comparison','cascade'].includes(m.kind)?'':`<button type="button" class="model-card-open" data-id="${esc(m.id)}" aria-label="${t('Model information')}">ⓘ</button>`}<span class="chip model-load">${esc(load)}</span></div><div class="muted model-row-meta">${m.kind==='comparison'?t('Reported server memory: {memory} (outside the basal budget)',{memory:m.reported_memory_bytes==null?t('Not reported'):gb(m.reported_memory_bytes)}):stats?t('{estimated} estimated → {resident} resident · {requests} · avg prob {prob}',{estimated:m.est_memory_bytes==null?t('unknown'):gb(m.est_memory_bytes),resident:m.rss_bytes==null?'—':gb(m.rss_bytes),requests:tp(stats.requests,'{n} request','{n} requests'),prob:pct(stats.avg_best_prob)}):t('{estimated} estimated → {resident} resident',{estimated:m.est_memory_bytes==null?t('unknown'):gb(m.est_memory_bytes),resident:m.rss_bytes==null?'—':gb(m.rss_bytes)})}</div>${progress}${warning}${m.error?`<div class="reason">${esc(m.error)}</div>`:''}<div class="model-row-actions">${actions}</div></div>`;
   }).join(''):`<div class="empty">${t('No model loaded · {link}',{link:`<a href="#manager/library">${t('Load a model')}</a>`})}</div>`;
+  const list=$('#loadedModels'), renderedRows=models.length?new Map([...rendered.children].map((node,index)=>[models[index].id,node])):new Map();
+  if(models.length)window.BasalUI.reconcile(list,model=>model.id,models,model=>renderedRows.get(model.id),(node,model)=>{
+    const next=renderedRows.get(model.id);
+    if(node.className===next.className&&node.innerHTML===next.innerHTML)return;
+    if(sameLoadedRowShape(node,next)){patchLoadedRow(node,next);return;}
+    const actions=new Map([...node.querySelectorAll('[data-restart],[data-unload]')].map(button=>[`${button.hasAttribute('data-restart')?'restart':'unload'}:${button.dataset.restart||button.dataset.unload}`,button]));
+    node.className=next.className;node.innerHTML=next.innerHTML;
+    for(const fresh of node.querySelectorAll('[data-restart],[data-unload]')){
+      const retained=actions.get(`${fresh.hasAttribute('data-restart')?'restart':'unload'}:${fresh.dataset.restart||fresh.dataset.unload}`);
+      if(!retained)continue;
+      [...retained.attributes].forEach(attribute=>retained.removeAttribute(attribute.name));
+      [...fresh.attributes].forEach(attribute=>retained.setAttribute(attribute.name,attribute.value));
+      retained.textContent=fresh.textContent;fresh.replaceWith(retained);
+    }
+  });
+  else list.replaceChildren(...rendered.childNodes);
   $('#loadedModels').querySelectorAll('[data-restart]').forEach(b=>b.onclick=()=>act(()=>restartOne(b.dataset.restart)));
+  if(focusAction){const replacement=[...$('#loadedModels').querySelectorAll(`[data-${focusAction}]`)].find(b=>b.dataset[focusAction]===focusId&&!b.disabled);if(replacement)replacement.focus();else{$('#loadedModels').tabIndex=-1;$('#loadedModels').focus();}}
   $('#loadedModels').querySelectorAll('[data-unload]').forEach(b=>b.onclick=()=>act(()=>unloadOne(b.dataset.unload)));
   if(statusCache?.router_available && Date.now()-cascadeRefreshAt>3000){cascadeRefreshAt=Date.now();renderCascadeDefinitions();}
 }
@@ -2076,9 +2265,9 @@ async function loadStats() {
 }
 function renderStats() {
   const entries=Object.entries(statsData.models||{});
-  $('#statsTable').innerHTML=`<div class="section-head"><h3>${t('Statistics')}</h3>${entries.length?`<button type="button" id="resetAllStats" class="destructive">${t('Reset all')}</button>`:''}</div>${entries.length?`<div class="table-wrap"><table><thead><tr><th>${t('Model')}</th><th>${t('Requests')}</th><th>${t('Questions')}</th><th>${t('Avg best-answer prob.')}</th><th>${t('Avg / p95 latency')}</th><th>${t('Input tokens')}</th><th>${t('Last used')}</th><th></th></tr></thead><tbody>${entries.map(([id,x])=>`<tr><td title="${esc(id)}">${esc(shortName(id))}${id.startsWith('comparison:')?comparisonBadge():''}</td><td>${x.requests}${x.errors?` <span class="reason">${tp(x.errors,'{n} errors','{n} errors')}</span>`:''}</td><td>${x.questions}</td><td>${pct(x.avg_best_prob)}</td><td>${num(x.avg_latency_ms,0)} / ${num(x.p95_ms,0)} ms</td><td>${x.input_tokens}</td><td>${x.last_used?esc(new Date(x.last_used*1000).toLocaleString()):'—'}</td><td><button type="button" data-reset="${esc(id)}">${t('Reset')}</button></td></tr><tr class="stats-types"><td colspan="8">${Object.entries(x.by_type||{}).map(([type,v])=>`<span class="chip">${esc(type)} · ${v.questions} · ${pct(v.avg_best_prob)}</span>`).join(' ')||`<span class="muted">${t('no answers yet')}</span>`}</td></tr>`).join('')}</tbody></table></div>`:`<div class="empty">${t('No decisions yet: statistics appear after the first playground, API or MCP decision.')}</div>`}`;
-  $('#statsTable').querySelectorAll('[data-reset]').forEach(b=>b.onclick=()=>act(async()=>{if(await confirmDialog({title:t('Reset statistics?'),description:t('The counters of {model} start from zero.',{model:b.dataset.reset}),confirmLabel:t('Reset'),destructive:true})){await api(`/api/stats/${encodeURIComponent(b.dataset.reset)}`,{method:'DELETE'});toast(t('Statistics reset'));await loadStats();}}));
-  const all=$('#resetAllStats'); if(all)all.onclick=()=>act(async()=>{if(await confirmDialog({title:t('Reset all statistics?'),description:t('The counters of every model start from zero. Benchmark results stay.'),confirmLabel:t('Reset all'),destructive:true})){await api('/api/stats',{method:'DELETE'});toast(t('Statistics reset'));await loadStats();}});
+  $('#statsTable').innerHTML=`<div class="section-head"><h3>${t('Statistics')}</h3>${entries.length?`<button type="button" id="resetAllStats" class="destructive">${t('Reset all')}</button>`:''}</div>${entries.length?`<div class="table-wrap"><table><thead><tr><th>${t('Model')}</th><th>${t('Requests')}</th><th>${t('Questions')}</th><th>${t('Avg best-answer prob.')}</th><th>${t('Avg / p95 latency')}</th><th>${t('Input tokens')}</th><th>${t('Last used')}</th><th></th></tr></thead><tbody>${entries.map(([id,x])=>`<tr><td title="${esc(id)}">${esc(shortName(id))}${id.startsWith('comparison:')?comparisonBadge():''}</td><td>${x.requests}${x.errors?` <span class="reason">${tp(x.errors,'{n} error','{n} errors')}</span>`:''}</td><td>${x.questions}</td><td>${pct(x.avg_best_prob)}</td><td>${num(x.avg_latency_ms,0)} / ${num(x.p95_ms,0)} ms</td><td>${x.input_tokens}</td><td>${x.last_used?esc(new Date(x.last_used*1000).toLocaleString()):'—'}</td><td><button type="button" data-reset="${esc(id)}">${t('Reset')}</button></td></tr><tr class="stats-types"><td colspan="8">${Object.entries(x.by_type||{}).map(([type,v])=>`<span class="chip">${esc(type)} · ${v.questions} · ${pct(v.avg_best_prob)}</span>`).join(' ')||`<span class="muted">${t('no answers yet')}</span>`}</td></tr>`).join('')}</tbody></table></div>`:`<div class="empty">${t('No decisions yet: statistics appear after the first playground, API or MCP decision.')}</div>`}`;
+  $('#statsTable').querySelectorAll('[data-reset]').forEach(b=>b.onclick=async()=>{if(await confirmDialog({title:t('Reset statistics?'),description:t('The counters of {model} start from zero.',{model:b.dataset.reset}),confirmLabel:t('Reset'),destructive:true}))await act(async()=>{await api(`/api/stats/${encodeURIComponent(b.dataset.reset)}`,{method:'DELETE'});toast(t('Statistics reset'));await loadStats();});});
+  const all=$('#resetAllStats'); if(all)all.onclick=async()=>{if(await confirmDialog({title:t('Reset all statistics?'),description:t('The counters of every model start from zero. Benchmark results stay.'),confirmLabel:t('Reset all'),destructive:true}))await act(async()=>{await api('/api/stats',{method:'DELETE'});toast(t('Statistics reset'));await loadStats();});};
 }
 const BENCH_HINTS={benchmark:t('5 warm-up, 30 sequential and 120 concurrent requests (8 at a time); items with a gold answer are scored. Own set: {link}.',{link:'<code>docs/BENCHMARK_SETS.md</code>'}),
   loadtest:t('basal-loadtest against the model: 10 warm-up, sequential requests for the latency, then the concurrent ones for the throughput. Synthetic states of about N tokens replace the set when given.'),
@@ -2117,7 +2306,7 @@ function updateBenchmarkForm() {
   document.querySelectorAll('#benchmarks [data-kinds]').forEach(x=>x.hidden=!x.dataset.kinds.split(' ').includes(kind));
   $('#benchmarkSet').hidden=kind==='modes'; $('#benchmarkPath').hidden=kind==='modes'||$('#benchmarkSet').value!=='custom';
   const levels=modelEntry($('#benchmarkModel').value)?.early_exit||[];
-  $('#bpEarlyExit').innerHTML=['',...levels].map(l=>`<option value="${esc(l)}">${l||'off'}</option>`).join('');
+  $('#bpEarlyExit').innerHTML=['',...levels].map(l=>`<option value="${esc(l)}">${l||t('off')}</option>`).join('');
   $('#bpEarlyExitField').hidden=kind!=='loadtest'||!levels.length;
   $('#benchmarkHint').innerHTML=BENCH_HINTS[kind];
 }
@@ -2128,7 +2317,7 @@ async function loadComparisonModes() {
   try{
     const d=await api(`/api/modes?id=${encodeURIComponent(id)}`);
     const preset=new Set(d.modes.filter(m=>!['ollama','llamacpp'].includes(m)).slice(0,2));  // external services: opt in
-    $('#bpModes').innerHTML=d.modes.map(m=>`<label><input type="checkbox" role="switch" data-mode="${esc(m)}"${preset.has(m)?' checked aria-checked="true"':' aria-checked="false"'}> ${esc(m)}</label>`).join('')||`<span class="muted">${t('No mode can run this model here.')}</span>`;
+    $('#bpModes').innerHTML=d.modes.map(m=>`<label><input type="checkbox" data-mode="${esc(m)}"${preset.has(m)?' checked':''}> ${esc(m)}</label>`).join('')||`<span class="muted">${t('No mode can run this model here.')}</span>`;
   }catch(e){comparisonFor='';$('#bpModes').innerHTML=`<span class="reason">${esc(e.message)}</span>`;}
 }
 const intOf=sel=>$(sel).value===''?undefined:Number($(sel).value);
@@ -2145,8 +2334,8 @@ $('#runBenchmark').onclick=()=>act(async()=>{
 $('#cancelBenchmark').onclick=()=>act(async()=>{await api('/api/benchmark',{method:'DELETE'});await refreshStatus();});
 function renderBenchmarkState(bench, ready) {
   const kind=$('#benchmarkKind').value, select=$('#benchmarkModel'), current=select.value;
-  const ids=kind==='modes'?modelData.filter(m=>m.downloaded).map(m=>m.id):ready.filter(m=>m.kind!=='cascade').map(m=>m.id);
-  const checkSelect=$('#engineCheckModel'), checkCurrent=checkSelect.value, checkIds=modelData.filter(m=>m.downloaded).map(m=>m.id);
+  const ids=kind==='modes'?modelData.filter(m=>m.downloaded&&m.kind!=='cascade').map(m=>m.id):ready.filter(m=>m.kind!=='cascade').map(m=>m.id);
+  const checkSelect=$('#engineCheckModel'), checkCurrent=checkSelect.value, checkIds=modelData.filter(m=>m.downloaded&&m.kind!=='cascade').map(m=>m.id);
   if(JSON.stringify([...checkSelect.options].map(o=>o.value))!==JSON.stringify(checkIds)){
     checkSelect.innerHTML=checkIds.map(id=>`<option value="${esc(id)}">${esc(id)}</option>`).join('');
     if(checkIds.includes(checkCurrent))checkSelect.value=checkCurrent;
@@ -2155,7 +2344,9 @@ function renderBenchmarkState(bench, ready) {
   const signature=JSON.stringify([kind,ids]);
   if(signature!==benchModelsSignature){
     benchModelsSignature=signature;
-    select.innerHTML=ready.map(m=>`<option value="${esc(m.id)}">${esc(modelLabel(m))}${m.kind==='comparison'?` · ${t('Comparison')}`:''}</option>`).join('');
+    const catalog=new Map(modelData.map(m=>[m.id,m]));
+    const options=ids.map(id=>kind==='modes'?catalog.get(id):ready.find(m=>m.id===id)).filter(Boolean);
+    select.innerHTML=options.map(model=>`<option value="${esc(model.id)}">${esc(modelLabel(model))}${model.kind==='comparison'?` · ${t('Comparison')}`:''}</option>`).join('');
     if(ids.includes(current))select.value=current;
     updateBenchmarkForm(); if(kind==='modes'){comparisonFor='';loadComparisonModes();}
   }
@@ -2190,7 +2381,7 @@ function renderBenchmarkResults() {
 }
 // Calibration: basal-calibrate on the user's labelled requests (a temporary uncalibrated child of the model; with task
 // questions the engine in basal-ui's process), or a file fitted elsewhere imported
-$('#calibrationBlock').innerHTML=`<div class="section-head"><h3>${t('Calibration')}</h3></div><div class="manager-fields"><label class="manager-field">${t('Model to calibrate')}<select id="calibrationModel"></select></label><label class="manager-field">${t('Labelled requests')}<input id="calibrationInput" type="text" placeholder="${t('/path/to/labelled.jsonl')}"></label><div class="manager-field"><span>${t('Certified error thresholds')}</span><div class="controls"><label><input id="calibrationT1" type="checkbox" checked> 1%</label><label><input id="calibrationT5" type="checkbox" checked> 5%</label></div></div><div class="manager-actions"><button type="button" id="runCalibration">${t('Calibrate')}</button><button type="button" id="cancelCalibration" hidden>${t('Cancel')}</button><span id="calibrationProgress" class="muted"></span><a class="dashboard-link" href="#logs/job%3Acalibrate">${t('Logs')}</a></div></div><div class="manager-fields"><label class="manager-field">${t('Calibration file to import')}<input id="calibrationImportPath" type="text" placeholder="${t('/path/to/CALIBRATION.custom.json fitted elsewhere')}"></label><div class="manager-actions"><button type="button" id="importCalibration">${t('Import')}</button></div></div><details class="manager-help"><summary>${t('How calibration works')}</summary><p class="muted">${t("Fits temperatures and certified thresholds on your labelled requests (format: {input}; the simple {run} items with {gold} work too). Decision questions run against a temporary uncalibrated copy of the model, which needs its memory once more while it runs; task questions (classify / verify / extract with gold) are certified on the answers as served, so the engine runs in basal-ui's process instead (cancelling then takes effect when basal-calibrate finishes). Import adds a file fitted elsewhere (basal-calibrate on another machine); one fitted on another model is listed with basal-serve's warning. The selected file applies from the model's next start.",{input:'<code>docs/CALIBRATION.md#input</code>',run:'<code>basal-run</code>',gold:'<code>gold</code>'})}</p></details><div id="calibrationFiles"></div><dialog id="reportDialog" class="confirm-dialog report-dialog" aria-labelledby="reportTitle"><h3 id="reportTitle">${t('Calibration report')}</h3><div id="reportDetails"></div><pre id="reportText" class="logs"></pre><div class="dialog-actions"><button type="button" id="reportClose">${t('Close')}</button></div></dialog>`;
+$('#calibrationBlock').innerHTML=`<div class="section-head"><h3>${t('Calibration')}</h3></div><div class="manager-fields"><label class="manager-field">${t('Model to calibrate')}<select id="calibrationModel"></select></label><label class="manager-field">${t('Labelled requests')}<input id="calibrationInput" type="text" placeholder="${t('/path/to/labelled.jsonl')}"></label><div class="manager-field"><span>${t('Certified error thresholds')}</span><div class="controls"><label><input id="calibrationT1" type="checkbox" checked> 1%</label><label><input id="calibrationT5" type="checkbox" checked> 5%</label></div></div><div class="manager-actions"><button type="button" id="runCalibration">${t('Calibrate')}</button><button type="button" id="cancelCalibration" hidden>${t('Cancel')}</button><span id="calibrationProgress" class="muted"></span><a class="dashboard-link" href="#logs/job%3Acalibrate">${t('Logs')}</a></div></div><div class="manager-fields"><label class="manager-field">${t('Calibration file to import')}<input id="calibrationImportPath" type="text" placeholder="${t('/path/to/CALIBRATION.custom.json fitted elsewhere')}"></label><div class="manager-actions"><button type="button" id="importCalibration">${t('Import')}</button></div></div><div id="calibrationFiles"></div><dialog id="reportDialog" class="confirm-dialog report-dialog" aria-labelledby="reportTitle"><h3 id="reportTitle">${t('Calibration report')}</h3><div id="reportDetails"></div><pre id="reportText" class="logs"></pre><div class="dialog-actions"><button type="button" id="reportClose">${t('Close')}</button></div></dialog>`;
 $('#calibrationBlock').insertAdjacentHTML('beforeend',`<details id="calibrationAdvanced"><summary>${t('Advanced')}</summary><div class="controls"><label><input type="checkbox" id="calStrict"> ${t('Strict')}</label><label>${t('Reference')} <input type="text" id="calReference" placeholder="${t('basal-1.5 or path')}"></label><label>${t('Min/type')} <input type="number" id="calMinType" min="1" value="1"></label><label>${t('Min blend')} <input type="number" id="calMinBlend" min="0" value="0"></label><label>${t('Min family')} <input type="number" id="calMinFamily" min="1" value="1"></label><label>${t('Min/set')} <input type="number" id="calMinSet" min="1" value="1"></label><label>${t('Concurrency')} <input type="number" id="calConcurrency" min="1" max="256" value="1"></label><label>${t('Compare')} <select id="calCompare"><option value="shipped">${t('shipped')}</option><option value="none">${t('none')}</option><option value="path">${t('calibration file…')}</option></select></label><label>${t('Calibration comparison file')} <input id="calComparePath" type="text" placeholder="${t('calibration file path')}" hidden></label><label><input type="checkbox" id="calSaveRows"> ${t('Save rows')}</label><label><input type="checkbox" id="calReportOnly"> ${t('Report only')}</label></div></details>`);
 $('#calibrationAdvanced').insertAdjacentHTML('beforeend',`<div class="manager-fields"><label class="manager-field">${t('Conformal coverage levels')}<input id="calConformal" type="text" placeholder="0.8, 0.9"><span id="calConformalReason" class="reason"></span></label><fieldset><legend>${t('Keep compared thresholds')}</legend><div class="controls">${['choice','noul','score'].map(type=>`<label><input type="checkbox" data-keep-type="${type}" disabled> ${esc(type)}</label>`).join('')}</div><span id="calKeepReason" class="reason"></span></fieldset></div>`);
 let calibrationOptions={}, keepSequence=0;
@@ -2210,10 +2401,8 @@ async function refreshKeepOptions(){
 $('#calCompare').onchange=()=>{const hidden=$('#calCompare').value!=='path';$('#calComparePath').hidden=hidden;$('#calComparePath').closest('label').hidden=hidden;refreshKeepOptions();};
 $('#calComparePath').oninput=refreshKeepOptions;
 $('#calCompare').onchange();
-['calStrict','calSaveRows','calReportOnly'].forEach(id=>{const x=$('#'+id);x.setAttribute('role','switch');setChecked(x,x.checked);});
 $('#calibrationInput').value=localStorage.getItem('basal-ui.calibrationInput')||'';
 $('#calibrationInput').oninput=()=>localStorage.setItem('basal-ui.calibrationInput',$('#calibrationInput').value);
-document.querySelectorAll('#calibrationBlock input[type=checkbox]').forEach(i=>{i.setAttribute('role','switch');setChecked(i,i.checked);});
 document.body.append($('#reportDialog'));  // a modal inside a hidden view would block the page without showing
 $('#reportClose').onclick=()=>$('#reportDialog').close();
 let calibrationRunning=false, calibrationBlocked=true, calibrationSignature='', calibrationReportSeen=null, calibrationSequence=0, lastCalibrationStatus='';
@@ -2306,6 +2495,8 @@ function renderCalibrationFiles(id, d) {
   const reason=layout&&calibrationBlocked?t('The installed Engine cannot calibrate this layout'):'';
   const mismatch=d.layout_mismatch_code?ts('Selected calibration layout differs from the load settings; certified thresholds will not apply.',d.layout_mismatch_code):'';
   const focused=document.activeElement, focusKey=focused?.closest('#calibrationFiles')?{name:focused.name,value:focused.value,refit:focused.dataset.refit,report:focused.dataset.report}:null;
+  const help=`<details id="calibrationHelp" class="manager-help"><summary>${t('How calibration works')}</summary><p class="muted">${t("Fits temperatures and certified thresholds on your labelled requests (format: {input}; the simple {run} items with {gold} work too). Decision questions run against a temporary uncalibrated copy of the model, which needs its memory once more while it runs; task questions (classify / verify / extract with gold) are certified on the answers as served, so the engine runs in basal-ui's process instead (cancelling then takes effect when basal-calibrate finishes). Import adds a file fitted elsewhere (basal-calibrate on another machine); one fitted on another model is listed with basal-serve's warning.",{input:'<code>docs/CALIBRATION.md#input</code>',run:'<code>basal-run</code>',gold:'<code>gold</code>'})}</p><p>${t('Input: one labelled Decision per JSONL line with a “state”, non-empty “questions”, and a “gold” answer for each question. Simple basal-run records with “gold” are also accepted.')}</p><p>${t('Example: a choice has probabilities 0.80 and 0.20. For a two-option choice, a Selected calibration with an effective temperature T = 2 maps each probability to pᵢ^(1/T) / Σpⱼ^(1/T). The top confidence becomes √0.80 / (√0.80 + √0.20) = 0.667 (66.7%), down from 80%; the top choice stays the same, but confidence can change whether it clears a certified threshold.')}</p><p>${t('This is an example, not a promised fit result; the fitted value depends on labelled Decisions. The Selected calibration is used the next time the model starts. If it is already loaded, restart it to apply.')}</p><p>${t('To return to the calibration supplied for this execution configuration, select Shipped calibration in the Use column.')}</p></details>`;
+  if(!$('#calibrationHelp'))$('#calibrationFiles').insertAdjacentHTML('beforebegin',help);
   const html=`<p class="muted">${context}<br>${selection}<br>${t('Fit layout')}: ${esc(layout||'—')}</p>${!available&&d.shipped?.error?`<p class="reason">${esc(d.shipped.error)}</p>`:''}${reason?`<p class="reason">${esc(reason)}</p>`:''}${mismatch?`<p class="reason">${esc(mismatch)}</p>`:''}<div class="table-wrap"><table><thead><tr><th>${t('Use')}</th><th>${t('Layout')}</th><th>${t('Fitted on')}</th><th>${t('Per type')}</th><th>${t('Certified thresholds')}</th><th>${t('Automated on CERT')}</th><th></th></tr></thead><tbody>${shipped}${d.files.map(f=>row(f,f.file,new Date(f.when*1000).toLocaleString())).join('')}</tbody></table></div>`;
   const content=JSON.stringify([id,html,d.calibrate_layout,d.default_layout,d.files,loaded?.restart_required]);
   if($('#calibrationFiles').dataset.content===content)return;
@@ -2457,8 +2648,8 @@ const OPTION_FIELDS={
   global_attn:{label:'Global attention kernel',kind:'select',values:['flex','triton'],graphOnly:true},
 };
 // action: "load" (Model manager), "save" (Models: set up the options of the next load), "restart" (a loaded model)
-const optionsButton=(id,media=false,action='load')=>`<button type="button" class="options-model" data-id="${esc(id)}" data-media="${media}" data-action="${action}" title="${t({load:'Load with options',save:'Set up the load options',restart:'Restart with other load options'}[action])}">⚙${t({load:' Options',save:' Setup',restart:''}[action])}</button>`;
-document.body.insertAdjacentHTML('beforeend',`<dialog id="loadOptions" class="confirm-dialog options-dialog" aria-labelledby="loadOptionsTitle"><h3 id="loadOptionsTitle">${t('Load options')}</h3><p id="optionsModel" class="muted"></p><p id="optionsSetupNote" class="muted option-note" hidden>${t('Media loads choose their mode (eager or vLLM) when loading from Model manager.')}</p><div id="optionsForm"></div><div id="optionsError" class="error-box" role="alert" hidden></div><div class="dialog-actions"><label><input type="checkbox" role="switch" id="optionsRemember"> ${t('Remember for this model')}</label><button type="button" id="optionsReset">${t('Reset to defaults')}</button><button type="button" id="optionsCancel">${t('Cancel')}</button><button type="button" id="optionsApply" class="primary">${t('Load')}</button></div></dialog>`);
+const optionsButton=(id,media=false,action='load')=>`<button type="button" class="options-model outline-action" data-id="${esc(id)}" data-media="${media}" data-action="${action}" title="${t({load:'Load with options',save:'Set up the load options',restart:'Restart with other load options'}[action])}">⚙${t({load:' Options',save:' Setup',restart:''}[action])}</button>`;
+document.body.insertAdjacentHTML('beforeend',`<dialog id="loadOptions" class="confirm-dialog options-dialog" aria-labelledby="loadOptionsTitle"><h3 id="loadOptionsTitle">${t('Load options')}</h3><p id="optionsModel" class="muted"></p><p id="optionsSetupNote" class="muted option-note" hidden>${t('Media loads choose their mode (eager or vLLM) when loading from Model manager.')}</p><div id="optionsForm"></div><div id="optionsError" class="error-box" role="alert" hidden></div><div class="dialog-actions"><label><input type="checkbox" id="optionsRemember"> ${t('Remember for this model')}</label><button type="button" id="optionsReset">${t('Reset to defaults')}</button><button type="button" id="optionsCancel">${t('Cancel')}</button><button type="button" id="optionsApply" class="primary">${t('Load')}</button></div></dialog>`);
 $('#optionsModel').insertAdjacentHTML('afterend',`<div id="loadPresetControls" class="controls"><select id="loadPresetSelect" aria-label="${t('Load preset')}"></select><button type="button" id="applyLoadPreset">${t('Apply')}</button><button type="button" id="saveLoadPreset">${t('Save as…')}</button><button type="button" id="deleteLoadPreset">${t('Delete')}</button></div>`);
 $('#saveLoadPreset').onclick=()=>promptPresetName('load');
 $('#applyLoadPreset').onclick=()=>{const v=presetData.load?.[$('#loadPresetSelect').value];if(v)renderOptionsForm({...optionsState.data.defaults,...v});};
@@ -2468,7 +2659,7 @@ let optionsState=null, optionsSequence=0;
 const optionValue=v=>v===null||v===undefined?'':String(v);
 function optionInput(key, value) {
   const f=OPTION_FIELDS[key], id=`opt-${key}`;
-  if(f.kind==='bool')return `<label><input type="checkbox" role="switch" id="${id}"${value?' checked aria-checked="true"':' aria-checked="false"'}> ${esc(t(f.label))}</label>`;
+  if(f.kind==='bool')return `<label><input type="checkbox" id="${id}"${value?' checked':''}> ${esc(t(f.label))}</label>`;
   const listed=(optionsState.data.load_choices?.[key]||f.values||[]).map(v=>Array.isArray(v)?v:[v,v]);
   const input=f.kind==='select'?`<select id="${id}">${listed.map(([v,l])=>`<option value="${esc(optionValue(v))}"${optionValue(v)===optionValue(value)?' selected':''}>${esc(t(l))}</option>`).join('')}${listed.some(([v])=>optionValue(v)===optionValue(value))?'':`<option value="${esc(optionValue(value))}" selected>${esc(value)}</option>`}</select>`
     :f.kind==='band'?`<span class="controls"><input type="number" id="${id}-lo" min="0" max="1" step="0.05" value="${esc(value?.[0])}" aria-label="${esc(t(f.label))} ${t('low')}"><input type="number" id="${id}-hi" min="0" max="1" step="0.05" value="${esc(value?.[1])}" aria-label="${esc(t(f.label))} ${t('high')}"></span>`
@@ -2560,7 +2751,7 @@ async function openLoadOptions(id, media=false, action='load', initialMode=null)
   const trigger=document.activeElement?.closest('.options-model');
   optionsState={id,media,restart,save,data,initialMode,trigger};
   $('#optionsModel').textContent=`${id}${media?` · ${t('with media')}`:''}${restart?` · ${t('restarts the running model')}`:save?` · ${t('kept for the next load')}`:''}`;
-  $('#optionsApply').textContent=restart?t('Restart'):save?t('Save'):t('Load');
+  $('#optionsApply').textContent=restart?t('Restart model'):save?t('Save'):t('Load');
   $('#optionsSetupNote').hidden=!save;
   $('#optionsRemember').closest('label').hidden=save;  // Save always remembers
   setChecked($('#optionsRemember'),initialMode?false:data.saved);
@@ -2572,7 +2763,7 @@ async function openLoadOptions(id, media=false, action='load', initialMode=null)
   dialog.showModal();
   $('#optionsForm').scrollTop=0;  // the dialog is reused: another model's options start at the top
 }
-document.addEventListener('click',e=>{const b=e.target.closest('.options-model');if(b){$('#modelLoaderDialog').close();act(()=>openLoadOptions(b.dataset.id,b.dataset.media==='true',b.dataset.action));}});
+document.addEventListener('click',e=>{const b=e.target.closest('.options-model');if(b){$('#modelLoaderDialog').close();openLoadOptions(b.dataset.id,b.dataset.media==='true',b.dataset.action).catch(error=>toast(error.message,'error'));}});
 $('#optionsCancel').onclick=()=>$('#loadOptions').close();
 $('#optionsReset').onclick=()=>renderOptionsForm(optionsState.data.defaults);
 $('#optionsApply').onclick=async()=>{
@@ -2582,12 +2773,14 @@ $('#optionsApply').onclick=async()=>{
     const invalid=[...$('#optionsForm').querySelectorAll('input,select')].find(el=>!el.disabled&&!el.closest('[hidden]')&&(!el.checkValidity()||(['opt-reread','opt-graph_memory_gb'].includes(el.id)&&el.value!==''&&Number(el.value)<=0)));
     if(invalid){invalid.setAttribute('aria-invalid','true');invalid.focus();throw new Error(t('Check the value of {option}.',{option:OPTION_FIELDS[invalid.id.slice(4)]?.label?t(OPTION_FIELDS[invalid.id.slice(4)].label):invalid.id}));}
     for(const [key,reason] of Object.entries(data.unavailable||{}))if(Object.hasOwn(options,key))throw new Error(t('Load option {option}: {reason}',{option:key,reason:t(reason)}));
-    if(remember||data.saved&&!initialMode){await api('/api/models/options',{method:'PUT',body:JSON.stringify({id,options:remember?options:{}})});if(id===$('#calibrationModel').value)loadCalibrations();}
+    if(remember||data.saved&&!initialMode)await withPending('',async()=>{await api('/api/models/options',{method:'PUT',body:JSON.stringify({id,media,options:remember?options:{}})});if(id===$('#calibrationModel').value)loadCalibrations();});
     if(save){$('#loadOptions').close();toast(t('Load options saved for {model}',{model:shortName(id)}));await loadModels();const replacement=[...document.querySelectorAll('.options-model')].find(b=>b.dataset.id===id&&b.dataset.action==='save'&&b.dataset.media===String(media)&&b.getClientRects().length);(replacement|| (trigger?.isConnected?trigger:null))?.focus();return;}
-    if(restart)await api('/api/restart',{method:'POST',body:JSON.stringify({id,options})});
-    else{statusSequence++;await api('/api/load',{method:'POST',body:JSON.stringify({id,...(media?{media:true}:{}),options})});}
-    $('#loadOptions').close(); toast(restart?t('Restarting {model}',{model:shortName(id)}):t('Model load started')); await refreshStatus();
-  }catch(e){$('#optionsError').textContent=e.message;$('#optionsError').hidden=false;}
+    await withPending('',async()=>{
+      if(restart)await api('/api/restart',{method:'POST',body:JSON.stringify({id,options})});
+      else{statusSequence++;await api('/api/load',{method:'POST',body:JSON.stringify({id,...(media?{media:true}:{}),options})});}
+      $('#loadOptions').close(); toast(restart?t('Restarting {model}',{model:shortName(id)}):t('Model load started')); await refreshStatus();
+    });
+  }catch(e){$('#optionsError').textContent=e.message;$('#optionsError').hidden=false;await refreshStatus();}
   finally{$('#optionsApply').disabled=false;}
 };
 function syncHistoryModels(models) {
@@ -2654,8 +2847,14 @@ function renderHistory(items) {
 async function toggleHistory(row) {
   const id=row.dataset.history, next=row.nextElementSibling, open=$('.history-open',row);
   if(next?.classList.contains('history-detail')){next.remove();historyOpen.delete(id);open.setAttribute('aria-expanded','false');return;}
-  const record=await api(`/api/history/${encodeURIComponent(id)}`);
-  historyOpen.set(id,record); row.after(historyDetailRow(record)); open.setAttribute('aria-expanded','true');
+  if(historyOpen.has(id)){row.after(historyDetailRow(historyOpen.get(id)));open.setAttribute('aria-expanded','true');return;}
+  if(row.dataset.loading)return;
+  row.dataset.loading='true';
+  try{
+    const record=await api(`/api/history/${encodeURIComponent(id)}`);
+    if(!row.isConnected)return;
+    historyOpen.set(id,record); row.after(historyDetailRow(record)); open.setAttribute('aria-expanded','true');
+  }finally{delete row.dataset.loading;}
 }
 function historyDetailRow(x) {
   const tr=document.createElement('tr'); tr.className='history-detail';
@@ -2690,38 +2889,41 @@ async function replayRequest(x) {
   showView('playground',true);
   if(model.kind==='comparison')DecisionTools.selectComparison(model.id);
 }
-function resetHistory(){historyAfter=null;historyBefore=null;historyBrowsingOlder=false;loadHistory('reset');}
+function resetHistory(){historyAfter=null;historyBefore=null;historyBrowsingOlder=false;return loadHistory('reset');}
 $('#historySearch').oninput=()=>{clearTimeout(historyDebounce);historyDebounce=setTimeout(resetHistory,300);};
 $('#historyModel').onchange=resetHistory;
-$('#historySource').querySelectorAll('[data-source]').forEach(b=>b.classList.toggle('active',b.dataset.source===historySource));
-$('#historySource').onclick=e=>{const b=e.target.closest('[data-source]');if(!b)return;historySource=b.dataset.source;$('#historySource').querySelectorAll('[data-source]').forEach(x=>x.classList.toggle('active',x===b));resetHistory();};
+$('#historySource').querySelectorAll('[data-source]').forEach(b=>{const active=b.dataset.source===historySource;b.classList.toggle('active',active);b.setAttribute('aria-pressed',String(active));});
+$('#historySource').onclick=e=>{const b=e.target.closest('[data-source]');if(!b)return;historySource=b.dataset.source;$('#historySource').querySelectorAll('[data-source]').forEach(x=>{const active=x===b;x.classList.toggle('active',active);x.setAttribute('aria-pressed',String(active));});resetHistory();};
 $('#historyMore').onclick=()=>loadHistory('more');
-$('#clearHistory').onclick=()=>act(async()=>{
+$('#clearHistory').onclick=async()=>{
   if(!await confirmDialog({title:t('Clear history?'),description:t('Every recorded Decision is deleted, including scheduled Batch.'),confirmLabel:t('Clear history'),destructive:true}))return;
-  const d=await api('/api/history',{method:'DELETE'}); toast(tp(d.cleared,'{n} decisions deleted','{n} decisions deleted')); resetHistory();
-});
+  await act(async()=>{const d=await api('/api/history',{method:'DELETE'}); toast(tp(d.cleared,'{n} decision deleted','{n} decisions deleted')); await resetHistory();});
+};
 async function loadLogs() {
-  clearTimeout(logTimer);
+  clearTimeout(logTimer);logTimer=null;
   if($('#logs').hidden)return;
-  const out=$('#logOutput'), source=logSource;
+  const sequence=++logSequence,out=$('#logOutput'), source=logSource;
   try{
     const d=await api(`/api/logs?source=${encodeURIComponent(source)}&after=${logAfter}${logGeneration?`&generation=${encodeURIComponent(logGeneration)}`:''}`);
-    if(source!==logSource)return;  // the user switched tabs meanwhile: that tab's own fetch renders
+    if(sequence!==logSequence||source!==logSource||$('#logs').hidden)return;
     if(logGeneration&&d.generation!==logGeneration){out.textContent='';logAfter=0;}
     logGeneration=d.generation;
-    $('#logSources').innerHTML=d.sources.map(x=>`<button type="button" data-logsource="${esc(x.id)}" class="${x.id===logSource?'active':''}" title="${esc(x.id)}">${esc(x.id==='basal-ui'?'basal-ui':shortName(x.id))}${x.state==='gone'?` <span class="chip">${t('gone')}</span>`:x.id.startsWith('job:')&&x.state==='running'?` <span class="chip">${t('running')}</span>`:''}</button>`).join('');
+    $('#logSources').setAttribute('role','group');$('#logSources').setAttribute('aria-label',t('Log source'));
+    $('#logSources').innerHTML=d.sources.map(x=>`<button type="button" data-logsource="${esc(x.id)}" class="${x.id===logSource?'active':''}" aria-pressed="${String(x.id===logSource)}" title="${esc(x.id)}">${esc(x.id==='basal-ui'?'basal-ui':shortName(x.id))}${x.state==='gone'?` <span class="chip">${t('gone')}</span>`:x.id.startsWith('job:')&&x.state==='running'?` <span class="chip">${t('running')}</span>`:''}</button>`).join('');
     const atBottom=out.scrollTop+out.clientHeight>=out.scrollHeight-8;
     if(d.lines.length){
       out.append(document.createTextNode(d.lines.map(x=>source==='basal-ui'?`${clock(x.ts)} ${x.text}`:x.text).join('\n')+'\n'));
       logAfter=d.lines.at(-1).seq;
+      const lines=out.textContent.split('\n');
+      if(lines.length>1001)out.textContent=lines.slice(-1001).join('\n');
     }
     $('#logEmpty').hidden=Boolean(out.textContent);
     if($('#logFollow').checked&&atBottom)out.scrollTop=out.scrollHeight;
   }catch(e){
-    if(source!==logSource)return;
+    if(sequence!==logSequence||source!==logSource)return;
     if(source!=='basal-ui'){toast(e.message,'error');showView('logs/basal-ui',true);return;}
   }
-  if(!$('#logs').hidden&&source===logSource)logTimer=setTimeout(loadLogs,2000);
+  if(!$('#logs').hidden&&source===logSource&&sequence===logSequence){clearTimeout(logTimer);logTimer=setTimeout(loadLogs,2000);}
 }
 $('#logSources').onclick=e=>{const b=e.target.closest('[data-logsource]');if(b)showView(`logs/${encodeURIComponent(b.dataset.logsource)}`,true);};
 $('#copyLogs').onclick=()=>copyText($('#logOutput').textContent,t('Log copied'));
@@ -2738,7 +2940,7 @@ function answerBest(a) {
   if(typeof a.noul==='number')return a.noul>=0.5?'true':'false';
   return a.type||null;
 }
-let batchRowsLoaded=0, batchRunning=false, batchResult=null, batchProgressMarkup=null;
+let batchRowsLoaded=0, batchRowsGeneration=0, batchRunning=false, batchResult=null, batchProgressMarkup=null;
 let batchPresetAvailable=false;
 async function loadBatchPresets() {
   const select=$('#batchPreset'), lang=$('#batchLang'), reason=$('#batchPresetReason');
@@ -2757,6 +2959,7 @@ loadBatchPresets();
 $('#batchInput').value=localStorage.getItem('basal-ui.batchInput')||'';
 $('#batchInput').oninput=()=>localStorage.setItem('basal-ui.batchInput',$('#batchInput').value);
 api('/api/batch/capabilities').then(c=>{const input=$('#batchStopAfter'); input.disabled=!c.stop_after; $('#batchStopHelp').textContent=c.stop_after?t('Stop after consecutive unanswered lines; 0 records per-line errors.'):t('Requires an Engine with Batch stop support');}).catch(()=>{});
+$('#batchStopAfter').closest('label').after($('#batchStopHelp'));
 function chooseBatch() {
   return new Promise(resolve=>{
     const dialog=$('#batchChoiceDialog');
@@ -2774,13 +2977,13 @@ function renderBatchState(job, ready) {
   ee.hidden=!levels.length;
   const running=Boolean(job?.running);
   $('#runBatch').disabled=running||!ids.length; $('#cancelBatch').hidden=!running;
-  const progressMarkup=!job?'':running?`<div class="progress-wrap"><div class="progress"><span style="width:${job.total?job.done/job.total*100:0}%"></span></div><small>${job.done} / ${job.total}</small></div>`:job.phase==='stopped_resumable'?`<div class="error-box">${t('Stopped, resumable.')} ${job.done} / ${job.total}<br>${esc(job.error)}${job.result?`<br><button type="button" class="btn destructive" id="restartStoppedBatch">${t('Restart')}</button>`:''}</div>`:job.phase==='error'?`<div class="error-box">${esc(job.error)}</div>`:job.phase==='cancelled'?`<p class="muted">${t('Cancelled.')}</p>`:'';
+  const progressMarkup=!job?'':running?`<div class="progress-wrap"><div class="progress"><span style="width:${job.total?job.done/job.total*100:0}%"></span></div><small>${job.done} / ${job.total}</small></div>`:job.phase==='stopped_resumable'?`<div class="error-box">${t('Stopped, resumable.')} ${job.done} / ${job.total}<br>${esc(job.error)}${job.result?`<br><button type="button" class="btn destructive" id="restartStoppedBatch">${t('Restart Batch')}</button>`:''}</div>`:job.phase==='error'?`<div class="error-box">${esc(job.error)}</div>`:job.phase==='cancelled'?`<p class="muted">${t('Cancelled.')}</p>`:'';
   if(progressMarkup!==batchProgressMarkup){$('#batchProgress').innerHTML=progressMarkup;batchProgressMarkup=progressMarkup;}
   if(job?.phase==='stopped_resumable'&&job.result)$('#restartStoppedBatch').onclick=()=>act(async()=>{
     const body={...job.result,choice:'restart'};
-    if(!await confirmDialog({title:t('Restart Batch'),description:t('Discard partial answers for {output} and restart this Batch?',{output:body.output}),confirmLabel:t('Restart'),destructive:true}))return;
+    if(!await confirmDialog({title:t('Restart Batch'),description:t('Discard partial answers for {output} and restart this Batch?',{output:body.output}),confirmLabel:t('Restart Batch'),destructive:true}))return;
     await api('/api/batch',{method:'POST',body:JSON.stringify(body)});
-    toast(t('Batch started')); await refreshStatus();
+    await batchStarted();
   });
   if(!running&&job?.phase==='done'&&(batchRunning||!batchResult))showBatchResult(job.result);
   batchRunning=running;
@@ -2791,12 +2994,22 @@ function showBatchResult(r) {
   const model=(statusCache?.models||[]).find(m=>m.id===r.model), label=model?modelLabel(model):r.model, comparison=r.model.startsWith('comparison:');
   if(r.accuracy!=null)batchAccuracy.set(`${r.input}\n${r.model}`,{input:r.input,label,comparison,accuracy:r.accuracy});
   $('#batchAccuracy').innerHTML=[...batchAccuracy.values()].map(x=>`<div>${esc(x.label)} ${x.comparison?comparisonBadge():''} · ${esc(x.input)} · ${t('accuracy')} ${pct(x.accuracy)}</div>`).join('');
-  $('#batchSummary').innerHTML=`<div class="chips"><span class="chip">${esc(label)}</span>${comparison?comparisonBadge():''}<span class="chip">${tp(r.items,'{n} items','{n} items')}</span><span class="chip">${tp(r.errors,'{n} errors','{n} errors')}</span><span class="chip">${esc(r.seconds)} s</span><span class="chip">${esc(r.items_per_s)} ${t('items/s')}</span><span class="chip">${t('server p50')} ${esc(r.server_latency_p50_ms??'—')} ms</span>${r.accuracy!=null?`<span class="chip">${t('accuracy')} ${pct(r.accuracy)}</span>`:''}</div><p class="muted mono">${esc(r.output)}</p>`;
+  $('#batchSummary').innerHTML=`<div class="chips"><span class="chip">${esc(label)}</span>${comparison?comparisonBadge():''}<span class="chip">${tp(r.items,'{n} item','{n} items')}</span><span class="chip">${tp(r.errors,'{n} error','{n} errors')}</span><span class="chip">${esc(r.seconds)} s</span><span class="chip">${esc(r.items_per_s)} ${t('items/s')}</span><span class="chip">${t('server p50')} ${esc(r.server_latency_p50_ms??'—')} ms</span>${r.accuracy!=null?`<span class="chip">${t('accuracy')} ${pct(r.accuracy)}</span>`:''}</div><p class="muted mono">${esc(r.output)}</p>`;
   $('#downloadBatch').hidden=$('#copyBatchPath').hidden=false;
-  batchRowsLoaded=0; $('#batchRows').innerHTML=''; loadBatchRows();
+  batchRowsLoaded=0; batchRowsGeneration++; $('#batchRows').innerHTML=''; loadBatchRows();
+}
+async function batchStarted() {
+  batchRunning=true;
+  batchRowsLoaded=0; batchRowsGeneration++;
+  $('#batchSummary').innerHTML=''; $('#batchRows').innerHTML=''; $('#batchMore').hidden=$('#downloadBatch').hidden=$('#copyBatchPath').hidden=true;
+  toast(t('Batch started')); await refreshStatus();
 }
 async function loadBatchRows() {
-  const d=await api(`/api/batch/rows?offset=${batchRowsLoaded}&limit=100`);
+  const generation=batchRowsGeneration, offset=batchRowsLoaded;
+  let d;
+  try { d=await api(`/api/batch/rows?offset=${offset}&limit=100`); }
+  catch(e) { if(generation!==batchRowsGeneration||offset!==batchRowsLoaded)return; toast(e.message,'error'); return; }
+  if(generation!==batchRowsGeneration||offset!==batchRowsLoaded)return;
   const rows=d.rows.map(x=>`<tr><td>${esc(x.id)}</td><td>${x.option!=null?`<span class="chip">${esc(x.prediction)}: ${esc(x.option)} (${pct(x.confidence)})</span>`:Object.entries(x.answers||{}).map(([n,a])=>`<span class="chip">${esc(n)}: ${esc(answerBest(a)??'—')}${a?.confidence!=null?` (${pct(a.confidence)})`:''}</span>`).join(' ')}${x.correct===true?` <span class="badge fit-fits">${t('correct')}</span>`:x.correct===false?` <span class="badge fit-too_large">${t('wrong')}</span>`:''}</td><td>${num(x.latency_ms,1)} ms</td><td>${x.error?`<span class="reason">${esc(httpFailure(x.status,textOf(x.error)))}${x.request_id?` [${t('request')} ${esc(x.request_id)}]`:""}</span>`:''}</td></tr>`).join('');
   if(!batchRowsLoaded)$('#batchRows').innerHTML=`<table><thead><tr><th>${t('Id')}</th><th>${t('Answer')}</th><th>${t('Latency')}</th><th>${t('Error')}</th></tr></thead><tbody></tbody></table>`;
   $('#batchRows tbody').insertAdjacentHTML('beforeend',rows);
@@ -2807,7 +3020,8 @@ $('#runBatch').onclick=()=>act(async()=>{
   const body={id:$('#batchModel').value,input:$('#batchInput').value.trim(),concurrency:Number($('#batchConcurrency').value)||16};
   if($('#batchOutput').value.trim())body.output=$('#batchOutput').value.trim();
   if(!$('#batchEarlyExit').hidden&&$('#batchEarlyExit').value)body.early_exit=$('#batchEarlyExit').value;
-  if(batchPresetAvailable&&$('#batchPreset').value){body.preset=$('#batchPreset').value;body.lang=$('#batchLang').value;}
+  body.preset=batchPresetAvailable&&$('#batchPreset').value?$('#batchPreset').value:null;
+  if(body.preset)body.lang=$('#batchLang').value;
   if(!$('#batchStopAfter').disabled){if(!$('#batchStopAfter').reportValidity())return; body.stop_after=Number($('#batchStopAfter').value);}
   try { await api('/api/batch',{method:'POST',body:JSON.stringify(body)}); }
   catch(e) {
@@ -2815,9 +3029,7 @@ $('#runBatch').onclick=()=>act(async()=>{
     body.choice=await chooseBatch(); if(body.choice==='cancel')return;
     await api('/api/batch',{method:'POST',body:JSON.stringify(body)});
   }
-  batchRunning=true;
-  $('#batchSummary').innerHTML=''; $('#batchRows').innerHTML=''; $('#batchMore').hidden=$('#downloadBatch').hidden=$('#copyBatchPath').hidden=true;
-  toast(t('Batch started')); await refreshStatus();
+  await batchStarted();
 });
 $('#cancelBatch').onclick=()=>act(async()=>{await api('/api/batch',{method:'DELETE'});await refreshStatus();});
 $('#downloadBatch').onclick=()=>{const a=document.createElement('a');a.href='/api/batch/download';a.click();};
@@ -2843,7 +3055,7 @@ async function loadInspectCalibrations() {
   try{
     const d=await api(`/api/calibrations?id=${encodeURIComponent(id)}`);
     if(sequence!==inspectCalibrationSequence||id!==$('#inspectModel').value)return;
-    sel.insertAdjacentHTML('beforeend',d.files.map(f=>{const count=f.fitted_on?.decisions;return `<option value="${esc(f.file)}"${f.file===d.selected?' selected':''}>${esc(new Date(f.when*1000).toLocaleString())} · ${count==null?'?':tp(count,'{n} decisions','{n} decisions')}</option>`;}).join(''));
+    sel.insertAdjacentHTML('beforeend',d.files.map(f=>{const count=f.fitted_on?.decisions;return `<option value="${esc(f.file)}"${f.file===d.selected?' selected':''}>${esc(new Date(f.when*1000).toLocaleString())} · ${count==null?'?':tp(count,'{n} decision','{n} decisions')}</option>`;}).join(''));
   }catch{}finally{
     if(sequence===inspectCalibrationSequence&&id===$('#inspectModel').value)sel.disabled=false;
   }
@@ -2853,7 +3065,7 @@ $('#startInspect').onclick=()=>act(async()=>{const orders=$('#inspectOrders').va
 $('#stopInspect').onclick=()=>act(async()=>{await api('/api/inspect',{method:'DELETE'});await refreshStatus();});
 function renderInspectState(state, job) {
   const loading=Boolean(job?.running), ready=state?.state==='ready', frame=$('#vizFrame');
-  $('#inspectState').textContent=loading?t('loading {model}…',{model:shortName(job.model)}):ready?t('{status}: {model} · {mode} on {device} · {orders}',{status:t('ready'),model:state.model,mode:state.mode,device:state.device,orders:tp(state.orders,'{n} option order','{n} option orders')}):job?.phase==='error'?t('Failed: {message}',{message:job.error}):t('idle');
+  $('#inspectState').textContent=loading?t('loading {model}…',{model:shortName(job.model)}):ready?t('{status}: {model} · {mode} on {device} · {orders}',{status:t('ready'),model:state.model,mode:state.mode,device:state.device,orders:tp(state.orders,'{n} option order','{n} option orders')}):state?.state==='error'?t('Failed: {message}',{message:state.error}):job?.phase==='error'?t('Failed: {message}',{message:job.error}):t('idle');
   $('#stopInspect').hidden=!(ready||loading); $('#startInspect').disabled=loading||!$('#inspectModel').value;
   if(ready&&!inspectReady){frame.dataset.loaded='';frame.onload=()=>{frame.dataset.loaded='1';};frame.src='/viz/';}
   if(!ready&&inspectReady){frame.src='about:blank';$('#inspectNotice').hidden=true;}
@@ -2868,7 +3080,7 @@ function inspectHandoff(request) {
   if(request.media)return {blocked:t('basal-viz reads text only; remove the media to inspect this request')};
   if(st.model!==request.model&&!(sv&&iv&&sv.family===iv.family&&sv.tier===iv.tier))
     return {blocked:t('the inspector runs {inspector}, this decision came from {model}: start the inspector with the bf16 weights of {weights}',{inspector:st.model,model:request.model,weights:sv?`${sv.family} ${sv.tier}`:request.model})};
-  const body=stripMcpMetadata(request), notes=[];
+  const body=window.BasalUI.stripMcpMetadata(request), notes=[];
   for(const key of ['model','think','think_text','early_exit','source_url'])delete body[key];
   const tasks=Object.entries(body.questions||{}).filter(([,q])=>TASK_TYPES.includes(q?.type)).map(([n])=>n);
   tasks.forEach(n=>delete body.questions[n]);
@@ -2918,14 +3130,15 @@ function showView(hash, updateHash=false) {
   $('.nav-tools').open=false;
   $('.appearance-controls details').open=false;
   StudioShell.onView(name,arg);
-  if(name!=='dashboard'){trafficGeneration++;trafficPending=false;}
+  if(name==='manager'&&arg)selectManagerTab(arg);
+  if(name==='batch')document.dispatchEvent(new Event('batch:view'));
+  if(name!=='dashboard'){trafficGeneration++;trafficPending=false;if(changed)scheduleStatusPoll();}
   else if(!wasDashboard)refreshStatus();
   const target=`#${name}${arg?`/${arg}`:''}`;
   if(updateHash&&location.hash!==target)history.pushState(null,'',target);
   else if(!raw&&!location.hash)history.replaceState(null,'',target);
   shownHash=location.hash;
-  clearTimeout(historyTimer); clearTimeout(logTimer);
-  if(name==='manager'&&arg)selectManagerTab(arg);
+  clearTimeout(historyTimer); clearTimeout(logTimer);logTimer=null;logSequence++;
   if(name==='backends')window.dispatchEvent(new Event('backends:view'));
   if(name==='history')loadHistory('reset');
   if(name==='logs'){
@@ -2993,4 +3206,8 @@ $('#saveMemory').onclick=async()=>{
 showView(location.hash);
 loadMemorySettings();
 loadPresets();refreshUpdates();
- (async()=>{try{renderHardware(await api('/api/hardware'));}catch(e){$('#deviceName').textContent=t('Hardware unavailable: {message}',{message:e.message});}await Promise.all([loadSettings(),loadModels(),loadExamples(),refreshStatus(),loadServe()]);restorePlaygroundLanguageDraft();})();
+initialLoading=true;updatePendingStatus();
+ (async()=>{try{renderHardware(await api('/api/hardware'));}catch(e){$('#deviceName').textContent=t('Hardware unavailable: {message}',{message:e.message});}try{await Promise.all([loadSettings(),loadModels(),loadExamples(),refreshStatus(),loadServe()]);restorePlaygroundLanguageDraft();}finally{initialLoading=false;updatePendingStatus();}})();
+Object.assign(window.BasalUI, {api: (...args) => window.api(...args), esc, setChecked, confirmDialog, toast, $, gb, pct, num, shortName, modelEntry, modelLabel, t, ts, tp, act, copyText, refreshStatus, rerenderFilters, selectModelsTab, showView, buildRequest, connectionEndpoint, syncRequest, parseQuestionCard, updateGateReferences, refreshOpenGates, renderSelectedMedia, showMediaError, decisionBase, certificateGap, decisionView, RESULT_VIEWS, modelEvidenceStamp, invalidateModelEvidence, readyModels, mediaTitle, comparisonBadge, readCostRows, renderCostMatrix, addQuestion, setSelectedMedia});
+// State accessors are published at the top of this file: scripts loaded earlier read them during this file's own
+// top-level rendering (addQuestion → updateMediaEvidence reads BasalUI.selectedMedia).

@@ -8,6 +8,8 @@ import re
 import stat
 import uuid
 
+from . import history_media, storage
+
 BUDGET = 256 * 1024 * 1024
 _SUPPORTED = (
     hasattr(os, "getuid")
@@ -16,46 +18,6 @@ _SUPPORTED = (
     and os.listdir in os.supports_fd
 )
 _NAME = re.compile(r"h_[0-9a-f]{32}_[0-9a-f]{32}\Z")
-
-
-def audio_paths(value, context=None, path=()):
-    """Find audio payloads using the same media contexts as History redaction."""
-    if isinstance(value, dict):
-        kind = value.get("type")
-        for key, item in value.items():
-            child = (*path, key)
-            if isinstance(item, str) and (
-                (context in ("audio_native", "audio_alias") and key == "data")
-                or (context == "audio_payload" and key in ("data", "url"))
-                or (context == "decision" and kind == "input_audio" and key in ("data", "audio_url", "content"))
-            ):
-                yield child, item
-            else:
-                next_context = None
-                if not path and key == "media":
-                    next_context = "media"
-                elif not path and key == "audio":
-                    next_context = "audio_alias"
-                elif not path and key == "input":
-                    next_context = "decision"
-                elif context == "media" and kind == "audio":
-                    next_context = "audio_native"
-                elif context == "decision" and kind == "input_audio" and key in ("input_audio", "audio_url"):
-                    next_context = "audio_payload"
-                elif context in ("decision", "audio_payload"):
-                    next_context = context
-                yield from audio_paths(item, next_context, child)
-    elif isinstance(value, list):
-        for i, item in enumerate(value):
-            if context == "audio_alias" and isinstance(item, str):
-                yield (*path, i), item
-            else:
-                next_context = (
-                    "audio_native"
-                    if context == "media" and isinstance(item, dict) and item.get("type") == "audio"
-                    else context
-                )
-                yield from audio_paths(item, next_context, (*path, i))
 
 
 def _directory_path(path):
@@ -70,13 +32,15 @@ def supported():
     return _SUPPORTED
 
 
-def _directory(path):
+def _directory(path, create=True):
     if not supported():
         raise OSError("History audio retention is unavailable on this platform")
     directory = _directory_path(path)
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if create:
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
-    if not stat.S_ISDIR(os.fstat(fd).st_mode) or os.fstat(fd).st_mode & 0o077:
+    info = os.fstat(fd)
+    if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o077 or info.st_uid != os.getuid():
         os.close(fd)
         raise OSError("History audio directory is not private")
     return fd
@@ -131,7 +95,7 @@ class AudioBudgetExceeded(OSError):
 
 
 def reserve(path, record, body, records):
-    values = [value for _, value in audio_paths(body)]
+    values = [value for _, value in history_media.audio_paths(body)]
     data = json.dumps(values, ensure_ascii=False).encode("utf-8")
     if len(data) > BUDGET:
         raise AudioBudgetExceeded("History audio exceeds the storage budget")
@@ -208,17 +172,15 @@ def pending_cleanup(path):
 
 
 def journal_add(path, records):
-    from . import settings
 
     additions = [{"id": r["id"], "_audio": r["_audio"]} for r in records if valid_ref(r, r.get("_audio"))]
     if additions:
         if not supported():
             raise OSError("History audio retention is unavailable on this platform")
-        settings._write_private(_journal(path), json.dumps(pending_cleanup(path) + additions))
+        storage.write_private(_journal(path), json.dumps(pending_cleanup(path) + additions))
 
 
 def cleanup(path, records):
-    from . import settings
 
     pending = pending_cleanup(path)
     if not pending:
@@ -231,12 +193,12 @@ def cleanup(path, records):
                 remove(fd, record)
     finally:
         os.close(fd)
-    settings._write_private(_journal(path), "[]")
+    storage.write_private(_journal(path), "[]")
 
 
 def for_replay(path, record, replay):
     try:
-        fd = _directory(path)
+        fd = _directory(path, create=False)
         try:
             retained = available(fd, record)
             return retained, restore(fd, record) if replay and retained else None
@@ -277,7 +239,7 @@ def restore(fd, record):
         if hashlib.sha256(data).hexdigest() != ref["sha256"]:
             return None
         values = json.loads(data)
-        paths = list(audio_paths(record.get("request", {})))
+        paths = list(history_media.audio_paths(record.get("request", {})))
         if (
             not paths
             or not isinstance(values, list)

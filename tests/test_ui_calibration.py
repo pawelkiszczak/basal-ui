@@ -1,3 +1,4 @@
+import io
 import json
 import os
 import threading
@@ -69,6 +70,25 @@ def test_calibrate_fits_against_a_temporary_child_lists_and_selects_the_file(tmp
             json.dump({**FITTED, "fitted_on": {**FITTED["fitted_on"], "layout": "qfirst"}}, f)
 
     monkeypatch.setattr(calibrate, "main", fake_main)
+    reservation_handoffs = []
+    start_temporary = Fleet.start_temporary
+
+    def observe_reservation(self, *args, **kwargs):
+        if args[0] == "calibrate":
+            reservation = kwargs.get("reservation")
+            reservation_handoffs.append((reservation, reservation in self.reserved))
+        return start_temporary(self, *args, **kwargs)
+
+    monkeypatch.setattr(Fleet, "start_temporary", observe_reservation)
+    reservation_releases = []
+    release_reservation = Fleet.release
+
+    def observe_release(self, kind):
+        if kind == "calibrate":
+            reservation_releases.append(kind)
+        return release_reservation(self, kind)
+
+    monkeypatch.setattr(Fleet, "release", observe_release)
     fleet = Fleet(
         models_dir_fn=lambda: tmp_path,
         platform_fn=lambda: "cpu",
@@ -96,14 +116,27 @@ def test_calibrate_fits_against_a_temporary_child_lists_and_selects_the_file(tmp
         while not calls and time.monotonic() < deadline:
             time.sleep(0.01)
         assert "calibrate" in fleet.temporary  # the uncalibrated child, without --api-keys, counted in the budget
+        assert reservation_handoffs == [("calibrate", True)]
         child = fleet.temporary["calibrate"].command
         assert "--no-calibration" in child and "--api-keys" not in child
         assert child[child.index("--layout") + 1] == "qfirst"
         busy = client.post("/api/calibrate", json={"id": "mini", "input": str(labelled)})
         assert busy.status_code == 409 and busy.json()["detail"] == "a calibrate job is already running"
+        reservation_releases.clear()
         release.set()
         job = wait_job(client)
+        assert reservation_releases == ["calibrate"]
         assert job["phase"] == "done", job["error"]
+
+        def reject_start(*_args, **_kwargs):
+            raise RuntimeError("calibration job start failed")
+
+        monkeypatch.setattr(fleet.jobs, "start", reject_start)
+        reservation_releases.clear()
+        refused = client.post("/api/calibrate", json={"id": "mini", "input": str(labelled)})
+        assert refused.status_code == 409
+        assert reservation_releases == ["calibrate"]
+        assert "calibrate" not in fleet.reserved
         assert calls[0][calls[0].index("--url") + 1] == "http://127.0.0.1:1"
         assert calls[0][calls[0].index("--model") + 1] == str(config)
         assert calls[0][calls[0].index("--layout") + 1] == "qfirst"
@@ -1222,7 +1255,7 @@ def test_refit_failed_or_cancelled_after_engine_write_does_not_publish(tmp_path,
     written, release = threading.Event(), threading.Event()
 
     def fit(argv):
-        Path(argv[argv.index("--out") + 1]).write_text(json.dumps(FITTED))
+        Path(argv[argv.index("--out") + 1]).write_text("partial JSON" if failure == "cancel" else json.dumps(FITTED))
         written.set()
         if failure == "strict":
             assert "--strict" in argv and "--reference" in argv
@@ -1310,3 +1343,87 @@ def test_refit_uses_declared_paired_revision_not_baseline_revision(tmp_path, mon
         assert job["phase"] == "done_with_warnings", job
         fitted = json.loads(Path(job["result"]["file"]).read_text())["fitted_on"]
         assert fitted["revision"] == "producer" and fitted["layout"] == "qfirst"
+
+
+def test_calibration_stem_skips_orphan_saved_rows(tmp_path):
+    (tmp_path / "fit.rows.jsonl").write_text("{}\n")
+    assert calibration.unique_path(tmp_path, "fit").name == "fit-1.json"
+
+
+def test_calibration_capture_excludes_output_from_other_threads():
+    logged = []
+    writer = calibration._Lines(SimpleNamespace(append=logged.append))
+    thread = threading.Thread(target=lambda: writer.write("server output\n"))
+    thread.start()
+    thread.join()
+    writer.write("calibration output\n")
+    assert writer.lines == ["calibration output"]
+    assert logged == ["calibration output"]
+
+
+def test_calibration_stdout_and_stderr_forward_to_their_own_streams(monkeypatch):
+    stdout, stderr, logged = io.StringIO(), io.StringIO(), []
+    monkeypatch.setattr(calibration.sys, "stdout", stdout)
+    monkeypatch.setattr(calibration.sys, "stderr", stderr)
+    log = SimpleNamespace(append=logged.append)
+    writer = calibration._Lines(log)
+
+    def fit(_argv):
+        print("captured stdout")
+        print("captured stderr", file=calibration.sys.stderr)
+        out_thread = threading.Thread(target=lambda: print("server stdout", file=calibration.sys.stdout))
+        err_thread = threading.Thread(target=lambda: print("server stderr", file=calibration.sys.stderr))
+        out_thread.start()
+        err_thread.start()
+        out_thread.join()
+        err_thread.join()
+
+    monkeypatch.setattr(calibrate, "main", fit)
+    calibration._basal_calibrate(SimpleNamespace(log=log, check=lambda: None), [], writer)
+    assert writer.lines == ["captured stdout", "captured stderr"]
+    assert logged == writer.lines
+    assert stdout.getvalue() == "server stdout\n"
+    assert stderr.getvalue() == "server stderr\n"
+
+
+def test_import_oserror_cleans_only_its_reserved_report(tmp_path, monkeypatch):
+    source = tmp_path / "source.json"
+    source.write_text(json.dumps(FITTED))
+    model_dir = tmp_path / "models"
+    model_dir.mkdir()
+
+    class Settings:
+        @staticmethod
+        def calibrations_dir(_model):
+            return model_dir
+
+    original_open = os.open
+
+    def fail_json_reservation(path, flags, mode=0o777):
+        if Path(path).suffix == ".json":
+            raise OSError(28, "disk full")
+        return original_open(path, flags, mode)
+
+    monkeypatch.setattr(calibration.os, "open", fail_json_reservation)
+    with pytest.raises(OSError, match="disk full"):
+        calibration.import_file("mini", Settings, source)
+    assert list(model_dir.iterdir()) == []
+
+
+def test_report_endpoint_rejects_non_regular_sidecar(tmp_path, monkeypatch):
+    _, app = make_app(tmp_path)
+    directory = settings.calibrations_dir("mini")
+    directory.mkdir(parents=True, exist_ok=True)
+    fitted = directory / "fit.json"
+    fitted.write_text(json.dumps(FITTED))
+    os.mkfifo(fitted.with_suffix(".report.txt"))
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        response = client.get("/api/calibrations/report", params={"id": "mini", "file": str(fitted)})
+    assert response.status_code == 404
+
+
+def test_calibration_summary_ignores_non_file_report_path(tmp_path):
+    fitted = tmp_path / "fit.json"
+    fitted.write_text(json.dumps(FITTED))
+    fitted.with_suffix(".report.txt").mkdir()
+    assert calibration.summary(fitted)["has_report"] is False

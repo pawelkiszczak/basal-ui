@@ -4,6 +4,7 @@ import json
 import socket
 import threading
 import time
+from pathlib import Path
 
 import httpx
 import pytest
@@ -125,6 +126,168 @@ def test_gateway_rejects_untrusted_host_on_forwarding_routes(fleet):
     assert response.status_code in (400, 403)
 
 
+def test_deeply_nested_json_has_a_typed_invalid_json_response(fleet):
+    nested = "[" * 10_000 + "0" + "]" * 10_000
+    with TestClient(build_app(fleet, fleet.stats), base_url="http://127.0.0.1") as client:
+        response = client.post(
+            "/v1/systemone",
+            content=nested,
+            headers={"content-type": "application/json"},
+        )
+    assert response.status_code == 400
+    assert response.json() == {"error": "malformed JSON", "code": "INVALID_JSON"}
+
+
+def test_ipv6_gateway_probe_uses_ipv6_socket_family(fleet, monkeypatch):
+    from basal_ui import gateway as gateway_module
+
+    config = {**settings.serve_settings(), "enabled": True, "host": "::", "port": 8123}
+    monkeypatch.setattr(settings, "serve_settings", lambda: config)
+    families = []
+
+    class ProbeSocket:
+        def __init__(self, family, *_args):
+            families.append(family)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def setsockopt(self, *_args):
+            pass
+
+        def bind(self, _address):
+            raise OSError("address is occupied")
+
+    monkeypatch.setattr(
+        gateway_module.socket,
+        "getaddrinfo",
+        lambda host, port, **_kwargs: [(socket.AF_INET6, socket.SOCK_STREAM, 0, "", (host, port, 0, 0))],
+    )
+    monkeypatch.setattr(gateway_module.socket, "socket", ProbeSocket)
+    status = Gateway(fleet, settings, fleet.stats).start()
+    assert families == [socket.AF_INET6]
+    assert status["error"] == "port 8123 on :: is in use"
+
+
+def test_status_does_not_report_a_dead_gateway_thread_as_running(fleet):
+    class DeadThread:
+        def is_alive(self):
+            return False
+
+    settings.update_serve({"enabled": True, "port": 8123})
+    gateway = Gateway(fleet, settings, fleet.stats)
+    gateway.thread = DeadThread()
+    gateway.snapshot = {
+        "host": "127.0.0.1",
+        "port": 8123,
+        "require_key": False,
+        "cors_origins": [],
+        "mcp": False,
+    }
+    status = gateway.status()
+    assert status["running"] is False
+    assert status["url"] is None
+
+
+def test_restart_holds_gateway_lock_through_start(fleet, monkeypatch):
+    gateway = Gateway(fleet, settings, fleet.stats)
+    monkeypatch.setattr(gateway, "stop", lambda: True)
+    attempted = threading.Event()
+    acquired = []
+
+    def start():
+        def acquire_lock():
+            locked = gateway.lock.acquire(blocking=False)
+            acquired.append(locked)
+            if locked:
+                gateway.lock.release()
+            attempted.set()
+
+        contender = threading.Thread(target=acquire_lock)
+        contender.start()
+        assert attempted.wait(5)
+        contender.join(5)
+        assert not contender.is_alive()
+
+    monkeypatch.setattr(gateway, "start", start)
+    restart = threading.Thread(target=gateway.restart)
+    restart.start()
+    restart.join(5)
+    assert not restart.is_alive()
+    assert acquired == [False]
+
+
+def test_gateway_checks_host_before_auth_and_key_usage(fleet):
+    app = build_app(fleet, fleet.stats)
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        protected = client.get("/v1/models", headers={"Host": "evil.example"})
+        key_usage = client.get("/v1/keys", headers={"Host": "evil.example"})
+        assert protected.status_code == key_usage.status_code == 400
+        assert "Invalid host header" in key_usage.text
+        assert client.get("/v1/keys").status_code == 200
+
+
+def test_gateway_checks_host_before_required_api_key(fleet, tmp_path):
+    keys_file = tmp_path / "keys.json"
+    keys_file.write_text('{"keys": []}')
+    app = build_app(fleet, fleet.stats, ApiKeys(keys_file))
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        invalid_host = client.get("/v1/keys", headers={"Host": "evil.example"})
+        missing_key = client.get("/v1/keys")
+    assert invalid_host.status_code == 400
+    assert "Invalid host header" in invalid_host.text
+    assert missing_key.status_code == 401
+    assert missing_key.json()["code"] == "UNAUTHORIZED"
+
+
+@pytest.mark.parametrize("host", ["::1", "::"])
+def test_gateway_accepts_ipv6_loopback_with_explicit_or_wildcard_host(fleet, host):
+    app = build_app(fleet, fleet.stats, host=host)
+    with TestClient(app, base_url="http://[::1]:7860") as client:
+        assert client.get("/health").status_code == 200
+
+
+def test_gateway_canonicalizes_noncanonical_ipv6_allowlist(fleet):
+    app = build_app(fleet, fleet.stats, host="2001:0db8::1")
+    with TestClient(app, base_url="http://[2001:db8::1]:7860") as client:
+        assert client.get("/health").status_code == 200
+
+
+def test_gateway_rejects_duplicate_origin_headers(fleet):
+    app = build_app(fleet, fleet.stats, cors_origins=["https://app.example"])
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        response = client.get(
+            "/v1/models",
+            headers=[("Origin", "https://app.example"), ("Origin", "")],
+        )
+        assert response.status_code == 403
+        assert response.json() == {
+            "error": "browser origin not allowed; add it to the API server's CORS origins",
+            "code": "ORIGIN_REFUSED",
+        }
+        preflight = client.options(
+            "/v1/models",
+            headers=[
+                ("Origin", "https://app.example"),
+                ("Origin", ""),
+                ("Access-Control-Request-Method", "GET"),
+            ],
+        )
+        assert preflight.status_code == 403 and preflight.json()["code"] == "ORIGIN_REFUSED"
+        foreign_preflight = client.options(
+            "/v1/models",
+            headers=[
+                ("Origin", "https://foreign.example"),
+                ("Access-Control-Request-Method", "GET"),
+            ],
+        )
+        assert foreign_preflight.status_code == 400
+        assert "access-control-allow-origin" not in foreign_preflight.headers
+
+
 def test_forwarding_counts_and_records_api_decisions(fleet):
     with TestClient(build_app(fleet, fleet.stats), base_url="http://127.0.0.1") as client:
         ok = client.post(
@@ -238,6 +401,13 @@ def test_keys_guard_every_route_and_stats_need_the_admin_key(fleet, tmp_path):
         assert client.get("/metrics", headers={"X-API-Key": "admin-secret"}).status_code == 200
         stats = client.get("/v1/stats", headers={"X-API-Key": "admin-secret"})
         assert stats.status_code == 200 and stats.json()["models"]["a/one"]["requests"] == 2
+        assert client.get("/v1/keys").status_code == 401
+        assert client.get("/v1/keys", headers=user).status_code == 403
+        key_usage = client.get("/v1/keys", headers={"X-API-Key": "admin-secret"})
+        assert key_usage.status_code == 200 and {key["name"] for key in key_usage.json()["keys"]} == {
+            "user",
+            "basal-ui",
+        }
         preflight = client.options(
             "/v1/systemone", headers={"Origin": "https://app.example", "Access-Control-Request-Method": "POST"}
         )
@@ -558,7 +728,7 @@ def test_configured_admin_secret_authenticates_real_gateway_and_is_not_persisted
         assert response.status_code == 200
         assert "basal_ui_models_loaded 0" in response.text
         assert secret not in (tmp_path / "settings.json").read_text()
-        key_file = settings._keys_path()
+        key_file = Path(gateway.keys.path)
         assert secret not in key_file.read_text()
         assert hashlib.sha256(secret.encode()).hexdigest() in key_file.read_text()
     finally:
@@ -1192,7 +1362,13 @@ def test_cascade_gateway_protocols_and_missing_fallback_probabilities(tmp_path, 
         assert invalid.status_code == 400 and len(received) == count
     assert all(path == "/v1/systemone" for path, _ in received)
     with httpx.Client(transport=transport) as child:
-        monkeypatch.setattr(fleet_module.httpx, "post", child.post)
+        monkeypatch.setattr(
+            fleet_module.httpx,
+            "post",
+            lambda url, **kwargs: child.post(
+                url, **{key: value for key, value in kwargs.items() if key != "trust_env"}
+            ),
+        )
         sync = fleet.decide("route", request, path="/v1/decisions", source="api")
     assert sync.status_code == 200 and sync.json()["answers"][0]["choice"] == "invoice"
     assert received[-1][0] == "/v1/systemone"

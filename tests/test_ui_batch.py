@@ -249,12 +249,36 @@ def test_state_only_batch_input_requires_preset_and_path_preview_accepts_it(clie
     assert response.status_code == 202 and wait_batch(client)["phase"] == "done"
 
 
-@pytest.mark.skipif(not engine.feature("presets"), reason="Engine 2.5 presets")
-def test_batch_rejects_unknown_preset(client, tmp_path):
+def test_batch_rejects_unknown_preset(client, tmp_path, monkeypatch):
+    from basal import presets
+
+    monkeypatch.setitem(engine.FEATURES, "presets", lambda: True)
+    monkeypatch.setattr(presets, "names", lambda: ["known"])
     source = tmp_path / "items.jsonl"
     source.write_text('{"state":"s","question":"q","options":["a","b"]}\n')
     response = client.post("/api/batch", json={"id": "mini", "input": str(source), "preset": "missing"})
-    assert response.status_code == 400 and "unknown preset" in response.json()["detail"]
+    assert response.status_code == 400
+    assert response.json() == {
+        "detail": "unknown preset 'missing'",
+        "code": "batch_preset_unknown",
+        "params": {"preset": "missing"},
+    }
+
+
+def test_batch_rejects_invalid_state_with_exact_coded_error_params(client, tmp_path, monkeypatch):
+    from basal import presets
+
+    monkeypatch.setitem(engine.FEATURES, "presets", lambda: True)
+    monkeypatch.setattr(presets, "names", lambda: ["known"])
+    source = tmp_path / "invalid.jsonl"
+    source.write_text('{"state": 1}\n')
+    response = client.post("/api/batch", json={"id": "mini", "input": str(source), "preset": "known"})
+    assert response.status_code == 400
+    assert response.json() == {
+        "detail": "invalid.jsonl: line 1 state must be a string",
+        "code": "batch_state_invalid",
+        "params": {"file": "invalid.jsonl", "line": 1},
+    }
 
 
 def test_batch_rejects_unsupported_preset_language(client, tmp_path):
@@ -806,3 +830,19 @@ def test_rank_passes_through_and_records_history_and_stats(client, child):
         "questions": 1,
         "avg_best_prob": None,
     }
+
+
+@pytest.mark.parametrize(
+    "malformed",
+    ["not-json", '{"answer": NaN}', '{"answer": Infinity}', '{"answer": -Infinity}', '{"answer": 1e309}'],
+)
+def test_batch_output_pagination_rejects_malformed_rows(client, child, tmp_path, malformed):
+    source = tmp_path / "items.jsonl"
+    source.write_text(json.dumps({"state": "s", "question": "q", "options": ["a", "b"]}) + "\n")
+    assert client.post("/api/batch", json={"id": "mini", "input": str(source)}).status_code == 202
+    job = wait_batch(client)
+    assert job["phase"] == "done"
+    Path(job["result"]["output"]).write_text('{"valid":true}\n' + malformed + "\n")
+    response = client.get("/api/batch/rows")
+    assert response.status_code == 400
+    assert "line 2" in response.json()["detail"]
