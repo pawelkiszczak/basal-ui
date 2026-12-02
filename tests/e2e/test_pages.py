@@ -11,7 +11,7 @@ import pytest
 
 from basal_ui.engine import feature
 from basal_ui.options import MODE_ORDER
-from tests.e2e.support import CHOICE, EXAMPLES, UI, advanced_requests, free_port
+from tests.e2e.support import CHOICE, EXAMPLES, LOAD_TIMEOUT, UI, advanced_requests, free_port
 
 sync_api = pytest.importorskip("playwright.sync_api", reason="install basal[e2e] and run: playwright install chromium")
 
@@ -30,7 +30,8 @@ VIEWS = {
     "settings": "Settings",
 }
 MANAGER_TABS = ("library", "usage", "benchmarks", "calibration")
-WAIT = 120_000  # ms: a decision of a large model, a model start
+WAIT = 120_000  # ms: a decision of a large model
+LOAD_WAIT = LOAD_TIMEOUT * 1000  # ms: a model start (BASAL_E2E_LOAD_TIMEOUT; --mode fast compiles for minutes)
 
 
 def test_stalled_lanes_and_overload_explanation(page, text_model):
@@ -2194,10 +2195,13 @@ def test_dashboard_live_updates_preserve_scroll_and_copy_selection(page, ui, tex
     }""")
     before = page.evaluate("scrollY")
     assert before > 100
+    # What the user sees must stay put: the selected row keeps its position in the viewport. Sections above it may
+    # still grow while data of a long session arrives (more models, longer charts), which scroll anchoring absorbs.
+    anchor = endpoint.evaluate("node => node.getBoundingClientRect().top")
     for _ in range(3):
         with page.expect_response(lambda response: "/api/traffic?" in response.url):
             pass
-        assert abs(page.evaluate("scrollY") - before) < 3
+        assert abs(endpoint.evaluate("node => node.getBoundingClientRect().top") - anchor) < 3
         assert page.evaluate("window.getSelection().toString()") == "/api/decide"
     page.evaluate("window.getSelection().removeAllRanges()")
 
@@ -2220,7 +2224,7 @@ def test_downloaded_model_loads_from_dashboard_and_batch_without_losing_input(br
             page.wait_for_function(
                 "id => statusCache?.models?.some(model => model.id === id && model.state === 'ready')",
                 arg=model_id,
-                timeout=WAIT,
+                timeout=LOAD_WAIT,
             )
             row.locator(".use-loaded-model").click()
             sync_api.expect(page.locator("#modelLoaderDialog")).to_be_hidden()
@@ -2292,7 +2296,7 @@ def test_backend_recommendation_load_preserves_saved_revision_and_settings(brows
         page.wait_for_function(
             "id => statusCache.models.some(model => model.id === id && ['ready', 'error'].includes(model.state))",
             arg=model_id,
-            timeout=WAIT,
+            timeout=LOAD_WAIT,
         )
         loaded = next(model for model in isolated_ui.get("/api/status")["models"] if model["id"] == model_id)
         assert loaded["state"] == "ready", f"model load failed: {loaded}"
@@ -2345,7 +2349,7 @@ def test_loading_from_batch_preserves_the_hidden_playground_media_draft(
         page.wait_for_function(
             "id => statusCache.models.some(model => model.id === id && model.state === 'ready')",
             arg=second_model["id"],
-            timeout=WAIT,
+            timeout=LOAD_WAIT,
         )
         if with_options:
             page.click("#openModelLoader")
