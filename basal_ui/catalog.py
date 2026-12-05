@@ -6,6 +6,7 @@ reports whether this machine can serve it and whether it fits the memory budget;
 
 import json
 import re
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import lru_cache
@@ -18,9 +19,12 @@ _REPO_RE = re.compile(
     r"(?:-(FP8|NVFP4|GGUF|MLX(?:-8bit|-6bit|-bf16|-fp4)?|oQ6e))?$"
 )
 _PICO_RE = re.compile(r"^basal-omni-(pico)(?:-(FP8|NVFP4|GGUF|MLX(?:-8bit)?))?$")
-AUTHORS = ("Remek", "pawelkiszczak", "agentGreg")
+ATTACHABLE = ("Qwen/Qwen3-4B",)
+ATTACH_REVISION = "1cfa9a7208912126459214e8b04321603b3df60c"
+ATTACHED_MODE_REASON = "attached models serve in eager, mps, mlx, mlx-q8 or fast"
 _BASE_FILES = ("*.json", "*.jinja", "*.model", "*.txt")
 TIER_ORDER = {"pico": 0, "mini": 1, "1.5B": 2, "4.5B": 3, "max": 4, "ultra": 5}
+AUTHORS = ("Remek", "pawelkiszczak", "agentGreg")
 CURRENT_TEXT_FAMILY = "basal-2.0"
 # docs/HARDWARE.md, Recommendation: bf16 on data-centre GPUs (launch-bound at batch 1) and on the RTX 4090 (FP8
 # compilation stalled there); FP8 on other GPUs with compute capability 8.9+
@@ -29,7 +33,7 @@ GIB = 1024**3
 # The --mode values of the CUDA graph engine, and what it holds besides the weights: CUDA graphs and the compile
 # workspace (basal 2.3.3-2.3.5 after start-up in --mode fast: basal-2.0-mini 7.1-9.0 GB for 3.19 GB of weights,
 # 4.5B 14.4-15.2 GB for 9.51, basal-omni-1.0-mini 18.9 for 15.9; H100, RTX 4060 Ti 16 GB, RTX 4090)
-GRAPH_ENGINE_MODES = ("fast", "fast-nocompile", "fast-exit", "fp8", "nvfp4")
+GRAPH_ENGINE_MODES = ("fast", "fast-nocompile", "fast-exit", "fp8", "nvfp4", "int8")
 GRAPH_ENGINE_OVERHEAD = 4 * GIB
 ASSESSMENT_TEMPLATES = {
     "cuda_graph_gpu": "needs an NVIDIA GPU (the CUDA graph engine)",
@@ -106,9 +110,49 @@ def message_fields(text: str | None, prefix: str) -> tuple[str | None, dict | No
     return _message_fields(text, tuple(code for code in ASSESSMENT_TEMPLATES if code.startswith(prefix)))
 
 
-def _suggestion(slot: str, model_id: str, code: str, **params) -> dict:
+def _suggestion(slot: str, model_id: str, code: str, *, reasons: list[str], **params) -> dict:
     text, code, params = _coded(code, **params)
-    return {"slot": slot, "id": model_id, "why": text, "why_code": code, "why_params": params}
+    return {"slot": slot, "id": model_id, "why": text, "why_code": code, "why_params": params, "reasons": reasons}
+
+
+def _suggestion_reasons(slot: str, item: "Assessment", *, preferred_format_selected: bool | None = None) -> list[str]:
+    reasons = []
+    mode_available = (
+        item.media_mode is not None and item.media_reason is None if slot == "multimodal" else item.runnable
+    )
+    if mode_available:
+        reasons.append("This model is compatible with an available Backend and Execution mode on this machine.")
+    if item.fit_now == "unknown":
+        memory_reason = {
+            "fits": "Available memory is unknown; estimated memory fits the hardware budget.",
+            "tight": "Available memory is unknown; estimated memory is a tight fit in the hardware budget.",
+            "unknown": "Memory fit cannot be estimated for this model.",
+        }.get(item.fit, "Estimated memory fits the hardware budget.")
+    else:
+        memory_reason = {
+            "fits": "Estimated memory fits the available memory now.",
+            "tight": "Estimated memory is a tight fit in the available memory now.",
+            "unknown": "Memory fit cannot be estimated for this model.",
+        }.get(item.fit_now, "Estimated memory fits the hardware budget.")
+    reasons.append(memory_reason)
+    reasons.append(
+        {
+            "recommended": (
+                "Preferred family and format; 4.5B is chosen when it fits comfortably, otherwise mini or the "
+                "smallest available tier."
+                if preferred_format_selected
+                else "Preferred family; selected for memory fit because the preferred format is unavailable or does "
+                "not fit."
+            ),
+            "best_quality": "Largest tier with a comfortable memory fit.",
+            "fastest": "Mini-tier heuristic, not measured throughput.",
+            "lightest": "Runnable recurrent model in the preferred available format.",
+            "multimodal": (
+                "Largest image/audio-capable checkpoint; a tight fit may be selected when none fits comfortably."
+            ),
+        }[slot]
+    )
+    return reasons
 
 
 # The basal-omni checkpoints that carry image / audio encoders (docs/OMNI.md); basal-omni-1.1-max is Gemma 4 Unified
@@ -120,7 +164,8 @@ MEDIA_KINDS = {
 }
 # Models with recurrent-state layers (Qwen3.5: Gated DeltaNet and attention layers), text only. basal-serve 2.4 serves
 # them in --mode fast / fast-nocompile on CUDA with flash-linear-attention (gdn_graph.GDNGraphBackend), refuses
-# fast-exit, fp8, nvfp4 and mps, and defaults to fast on Hopper with fla, eager elsewhere; mlx is not checked on them
+# fast-exit, fp8, nvfp4 and mps, and defaults to fast on Hopper with fla, eager elsewhere; 2.4.1's mlx is not checked on
+# them, 2.5.0's --mode mlx serves them from bf16 weights (basal/engine.py MLXBackend; basal_ui.options, "mlx_recurrent")
 # (basal/server.py:default_mode, basal/gdn_graph.py:refused, default_fast).
 RECURRENT_MODELS = {("basal-omni", "pico")}
 
@@ -143,10 +188,62 @@ class Variant:
     weights_only: bool = False  # a GGUF repository without tokenizer and calibration: they come from base_repo
     recurrent: bool = False  # RECURRENT_MODELS
     cache_revision: str | None = None  # the complete snapshot selected by the offline catalog
+    local_dir: str | None = None
+    attached_format: int | None = None
+    exit_heads: bool = False  # the repository ships exit_heads/heads.pt (--mode fast-exit)
 
     @property
     def community(self) -> bool:
-        return self.author != "Remek"
+        return self.family != "attached" and self.author != "Remek"
+
+
+def attached_variants(records, models_dir) -> list[Variant]:
+    """Build catalog variants from persistent attached-model records."""
+    out = []
+    for record in records:
+        base, model_id, directory = record.get("base"), record.get("id"), record.get("out_dir")
+        if not isinstance(base, str) or base not in ATTACHABLE or not isinstance(directory, str):
+            continue
+        if model_id != "attached/" + base.lower().replace("/", "-"):
+            continue
+        path = Path(models_dir) / "attached" / model_id.split("/", 1)[1]
+        if str(path) != directory:
+            continue
+        unsafe = path.parent.is_symlink() or path.is_symlink()
+        try:
+            config = {} if unsafe else json.loads((path / "config.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            config = {}
+        if not isinstance(config, dict):
+            config = {}
+        weights = [] if unsafe else [p for p in path.glob("*.safetensors") if p.is_file()]
+        try:
+            weight_bytes = sum(p.stat().st_size for p in weights) if weights else None
+        except OSError:
+            weight_bytes = None
+        try:
+            params = float(config.get("num_parameters") or (weight_bytes or 0) / 2)
+        except (TypeError, ValueError):
+            params = (weight_bytes or 0) / 2
+        tier = f"{params / 1_000_000_000:.1f}B"
+        out.append(
+            Variant(
+                model_id,
+                base,
+                "attached",
+                tier,
+                "bf16",
+                "bf16",
+                None,
+                weight_bytes,
+                True,
+                author=base.split("/", 1)[0],
+                local_dir=str(path),
+                cache_revision=record.get("revision"),
+                attached_format=record.get("format"),
+            )
+        )
+    return out
 
 
 @dataclass(frozen=True)
@@ -249,12 +346,16 @@ def _variants(
             weights_only,
             (family, tier) in RECURRENT_MODELS,
             cache_revision,
+            exit_heads=EXIT_HEADS in files,
         )
 
     if port == "GGUF":
         return [make(name, size) for name, size in files.items() if name.lower().endswith(".gguf")]
     sizes = [size for name, size in files.items() if name.endswith(".safetensors") and not _optional(name)]
     return [make(None, sum(sizes) if sizes and None not in sizes else None)]
+
+
+EXIT_HEADS = "exit_heads/heads.pt"  # basal-serve --mode fast-exit loads these from the snapshot
 
 
 @lru_cache(maxsize=1)
@@ -322,8 +423,8 @@ def _cache_variants(cache_dir: Path) -> list[Variant]:
             revisions.insert(0, main)
         selected = None
         for rev in revisions:
-            files = {f.file_name: f.size_on_disk for f in rev.files}
-            weights = _cached_weight_paths(rev.snapshot_path, parse_repo(repo.repo_id)[2])
+            files = {f.file_path.relative_to(rev.snapshot_path).as_posix(): f.size_on_disk for f in rev.files}
+            weights = _cached_weight_paths(rev.snapshot_path, parse_repo(repo.repo_id)[2], cache_root=cache_dir)
             if weights is not None:
                 selected = rev, files, weights
                 break
@@ -418,7 +519,12 @@ def _mode(v: Variant, hw: Hardware) -> tuple[str | None, str | None]:
             return None, _text("gguf_dependency")
         return "gguf", None
     if v.recurrent:  # basal-serve defaults to fast on Hopper with fla, eager elsewhere
-        fast = hw.platform == "cuda" and cap[0] == 9 and "fla" in hw.engines
+        fast = False
+        if hw.platform == "cuda" and "fla" in hw.engines:
+            from basal import gdn_graph
+
+            architectures = getattr(gdn_graph, "ACCELERATED_ARCHITECTURES", None)
+            fast = cap in architectures if architectures is not None else cap[0] == 9
         return ("fast" if fast else "eager"), None
     if hw.platform == "cuda":
         if hw.cuda_capability and cap < (8, 0) and not v.experimental:
@@ -427,11 +533,15 @@ def _mode(v: Variant, hw: Hardware) -> tuple[str | None, str | None]:
     if hw.platform == "apple":
         if "mlx" in hw.engines:
             return "mlx", None
+        if v.family == "attached":
+            return "mps", None
         if v.experimental:
             return None, _text("omni_apple_dependency")
         return "mps", None
     if "tpu" in hw.engines and not v.experimental:
         return "tpu", None
+    if v.family == "attached":
+        return "eager", None
     if v.experimental:
         return None, _text("omni_hardware")
     return "eager", None
@@ -456,9 +566,29 @@ def _fit(est: int | None, budget: int | None) -> str:
     return "too_large"
 
 
-def assess(v: Variant, hw: Hardware) -> Assessment:
+def is_graph_backend(mode):
+    from basal.server import MODES
+
+    return MODES.get(mode, (None,))[0] == "graph"
+
+
+def graph_memory_bytes(value):
+    """Convert graph GiB to bytes without overflowing the floating-point estimate."""
+    if value > sys.float_info.max / GIB:
+        raise ValueError("load option graph_memory_gb is too large to convert to bytes")
+    try:
+        return int(value * GIB)
+    except (OverflowError, ValueError):
+        raise ValueError("load option graph_memory_gb is too large to convert to bytes") from None
+
+
+def assess(v: Variant, hw: Hardware, options: dict | None = None) -> Assessment:
     mode, reason = _mode(v, hw)
-    overhead = GRAPH_ENGINE_OVERHEAD if mode in GRAPH_ENGINE_MODES else GIB
+    overhead = GIB
+    effective_mode = (options or {}).get("mode") or mode
+    if effective_mode in GRAPH_ENGINE_MODES:
+        graph_memory = (options or {}).get("graph_memory_gb") if is_graph_backend(effective_mode) else None
+        overhead = graph_memory_bytes(graph_memory) if graph_memory else GRAPH_ENGINE_OVERHEAD
     est = int(v.weights_bytes * 1.2) + overhead if v.weights_bytes is not None else None  # weights + runtime + KV cache
     fit = _fit(est, hw.memory_bytes) if hw.memory_bytes else "unknown"
     fit_now = _fit(est, hw.available_bytes)
@@ -470,7 +600,11 @@ def preferred_format(hw: Hardware) -> str:
     """The format label to recommend on this machine."""
     if hw.platform == "cuda":
         name = hw.device_name.upper()
-        if (hw.cuda_capability or (0, 0)) >= (8, 9) and not any(gpu in name for gpu in _BF16_GPUS):
+        if (
+            "rocm" not in hw.engines
+            and (hw.cuda_capability or (0, 0)) >= (8, 9)
+            and not any(gpu in name for gpu in _BF16_GPUS)
+        ):
             return "FP8"
         return "bf16"
     if hw.platform == "apple" and "mlx" in hw.engines:
@@ -489,10 +623,13 @@ def _gb(size: int | None) -> str:
 
 
 def suggest(items: list[Assessment], hw: Hardware, *, packed: bool = True) -> list[dict]:
-    """Suggestion cards [{"slot", "id", "why"}] in slot order recommended, best_quality, fastest, lightest, multimodal;
-    a slot is left out when nothing qualifies. Only variants that fit both the memory budget and the memory available
-    now are candidates, and a comfortable fit wins over a tight one. Where the available memory is unknown, the budget
-    fit stands in for it."""
+    """Return up to five localized suggestion slots: recommended, best_quality, fastest, lightest and multimodal.
+
+    A slot is omitted when it has no eligible candidate; best_quality and fastest are also omitted when their
+    candidate duplicates another core slot. Lightest and multimodal are selected independently and may share a model.
+    Candidates must fit the memory budget and available memory now; a comfortable fit wins over a tight one. Where
+    available memory is unknown, the budget fit stands in for it.
+    """
 
     def now(a: Assessment) -> str:
         return a.fit if a.fit_now == "unknown" else a.fit_now
@@ -501,7 +638,11 @@ def suggest(items: list[Assessment], hw: Hardware, *, packed: bool = True) -> li
         pool = [a for a in pool if now(a) == "fits"] or [a for a in pool if now(a) == "tight"]
         return max(pool, key=lambda a: TIER_ORDER.get(a.variant.tier, -1), default=None)
 
-    fitting = [a for a in items if not a.variant.community and a.fit != "too_large" and now(a) != "too_large"]
+    fitting = [
+        a
+        for a in items
+        if a.variant.family != "attached" and not a.variant.community and a.fit != "too_large" and now(a) != "too_large"
+    ]
     text = [a for a in fitting if a.runnable and not a.variant.experimental]
     families = sorted({a.variant.family for a in text}, reverse=True)
     suggestions = []
@@ -550,15 +691,35 @@ def suggest(items: list[Assessment], hw: Hardware, *, packed: bool = True) -> li
                     if memory is not None
                     else "suggest_packed_unknown"
                 )
-            suggestions.append(_suggestion("recommended", v.id, code, **params))
+            suggestions.append(
+                _suggestion(
+                    "recommended",
+                    v.id,
+                    code,
+                    reasons=_suggestion_reasons(
+                        "recommended", recommended, preferred_format_selected=v.label == preferred_format(hw)
+                    ),
+                    **params,
+                )
+            )
         if best and best is not recommended:
             suggestions.append(
-                _suggestion("best_quality", best.variant.id, "suggest_best", estimate=_gb_number(best.est_memory_bytes))
+                _suggestion(
+                    "best_quality",
+                    best.variant.id,
+                    "suggest_best",
+                    reasons=_suggestion_reasons("best_quality", best),
+                    estimate=_gb_number(best.est_memory_bytes),
+                )
             )
         if fastest and fastest not in (recommended, best):
             suggestions.append(
                 _suggestion(
-                    "fastest", fastest.variant.id, "suggest_fastest", estimate=_gb_number(fastest.est_memory_bytes)
+                    "fastest",
+                    fastest.variant.id,
+                    "suggest_fastest",
+                    reasons=_suggestion_reasons("fastest", fastest),
+                    estimate=_gb_number(fastest.est_memory_bytes),
                 )
             )
     light = [a for a in fitting if a.runnable and a.variant.recurrent]
@@ -571,6 +732,7 @@ def suggest(items: list[Assessment], hw: Hardware, *, packed: bool = True) -> li
                 "lightest",
                 pick.variant.id,
                 "suggest_lightest",
+                reasons=_suggestion_reasons("lightest", pick),
                 tier=pick.variant.tier,
                 estimate=_gb_number(pick.est_memory_bytes),
                 mode=pick.mode,
@@ -587,6 +749,7 @@ def suggest(items: list[Assessment], hw: Hardware, *, packed: bool = True) -> li
                     "multimodal",
                     multimodal.variant.id,
                     "suggest_multimodal",
+                    reasons=_suggestion_reasons("multimodal", multimodal),
                     kinds=list(multimodal.variant.media),
                     mode=media_mode,
                 ),
@@ -605,6 +768,13 @@ def suggest(items: list[Assessment], hw: Hardware, *, packed: bool = True) -> li
 def _optional(name: str) -> bool:
     """Files the default serving modes never read: the 4.5B's thinking-mode model (think/, a second full copy)."""
     return name.startswith("think/")
+
+
+# engine 2.5's prepared start-up kernels (prepared/<key>/, one per GPU class and engine version). basal-ui downloads them
+# with the model: it passes basal-serve the snapshot directory, where --prepared auto finds them (prepared.locate); the
+# engine fetches them itself only for a Hugging Face id. A snapshot without them (downloaded before the repository
+# shipped them) is still complete: without kernels for its GPU, basal-serve compiles as on a cold start.
+PREPARED = "prepared/*"
 
 
 def download_kwargs(v: Variant, revision: str | None = None) -> dict:
@@ -641,35 +811,180 @@ def _base_revision(v: Variant) -> dict:
     return {"revision": v.base_revision} if v.base_revision else {}
 
 
-def is_downloaded(v: Variant, cache_dir: Path, revision: str | None = None) -> Path | None:
-    """The local snapshot directory if the weights and any required base metadata are cached."""
+def _attached_weights_complete(path: Path) -> bool:
+    try:
+        index = json.loads((path / "model.safetensors.index.json").read_text(encoding="utf-8"))
+        expected = {f"model-{i:05d}-of-00003.safetensors" for i in range(1, 4)}
+        return set(index["weight_map"].values()) == expected and all(
+            (path / name).is_file() and (path / name).stat().st_size > 0 for name in expected
+        )
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
+def _attached_weight_sources(v: Variant, cache_root: Path, trusted_source: Path | None) -> set[Path]:
+    if trusted_source is None:
+        if not v.cache_revision:
+            return set()
+        trusted_source = cache_root / f"models--{v.repo.replace('/', '--')}" / "snapshots" / v.cache_revision
+    trusted_source = Path(trusted_source)
+    weights = _cached_weight_paths(trusted_source, v.port, cache_root=cache_root)
+    if not weights:
+        return set()
+    try:
+        return {trusted_source.resolve(), *(path.resolve() for path in weights)}
+    except (OSError, RuntimeError):
+        return set()
+
+
+def _validated_download(
+    v: Variant,
+    cache_dir: Path,
+    revision: str | None = None,
+    trusted_weight_source: Path | None = None,
+) -> tuple[Path, list[Path]] | None:
+    if v.local_dir is not None:
+        path = Path(v.local_dir)
+        if v.family == "attached" and (
+            v.cache_revision != ATTACH_REVISION or path.parent.is_symlink() or path.is_symlink()
+        ):
+            return None
+        try:
+            meta = json.loads((path / "basal.json").read_text(encoding="utf-8"))
+            cal = json.loads((path / "CALIBRATION.json").read_text(encoding="utf-8"))
+            config = json.loads((path / "config.json").read_text(encoding="utf-8"))
+            weights = _variant_weight_paths(v, path, cache_dir, trusted_weight_source)
+            valid = (
+                _attached_weights_complete(path)
+                and meta.get("attached", {}).get("base") == v.repo
+                and (v.cache_revision is None or meta.get("attached", {}).get("revision") == v.cache_revision)
+                and meta.get("readout")
+                and type(v.attached_format) is int
+                and meta.get("prompt") == v.attached_format
+                and v.attached_format in (1, 2)
+                and isinstance(cal, dict)
+                and isinstance(config, dict)
+                and (path / "config.json").is_file()
+                and (path / "tokenizer.json").is_file()
+                and weights
+                and all(weight.stat().st_size > 0 for weight in weights)
+            )
+            return (path, weights) if valid else None
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
+            return None
     from huggingface_hub import snapshot_download
 
+    kwargs = download_kwargs(v, revision)
+    if "ignore_patterns" in kwargs:  # huggingface_hub: any kept file missing makes the snapshot incomplete
+        kwargs["ignore_patterns"] = [*kwargs["ignore_patterns"], PREPARED]
     try:
-        path = Path(
-            snapshot_download(v.repo, cache_dir=cache_dir, local_files_only=True, **download_kwargs(v, revision))
-        )
+        path = Path(snapshot_download(v.repo, cache_dir=cache_dir, local_files_only=True, **kwargs))
     except Exception:  # noqa: BLE001 — an absent or partial snapshot is not downloaded
         return None
-    weights = _cached_weight_paths(path, v.port, v.gguf_file)
-    return path if weights and (not v.base_repo or base_dir(v, cache_dir) is not None) else None
+    weights = _cached_weight_paths(path, v.port, v.gguf_file, cache_root=cache_dir)
+    if (
+        not weights
+        or (v.family == "attached-base" and not _attached_weights_complete(path))
+        or (v.base_repo and base_dir(v, cache_dir) is None)
+    ):
+        return None
+    return path, weights
 
 
-def _cached_weight_paths(path: Path, port: str, gguf_file: str | None = None) -> list[Path] | None:
-    """The complete weight files in one HF snapshot, or None when its index or files are incomplete."""
+def is_downloaded(
+    v: Variant,
+    cache_dir: Path,
+    revision: str | None = None,
+    *,
+    trusted_weight_source: Path | None = None,
+) -> Path | None:
+    """The local snapshot directory if the weights and any required base metadata are cached."""
+    validated = _validated_download(v, cache_dir, revision, trusted_weight_source)
+    return validated[0] if validated else None
+
+
+def _variant_weight_paths(
+    v: Variant, path: Path, cache_root: Path, trusted_weight_source: Path | None = None
+) -> list[Path] | None:
+    trusted_paths = _attached_weight_sources(v, cache_root, trusted_weight_source) if v.family == "attached" else ()
+    return _cached_weight_paths(path, v.port, v.gguf_file, cache_root=cache_root, trusted_paths=trusted_paths)
+
+
+def _contained_weight_path(candidate, snapshot_path, cache_root, trusted_paths=()) -> bool:
+    """Whether a file resolves inside its snapshot, its repository's pinned Hub blobs, or an explicitly trusted base.
+
+    A `models--…` entry of the configured root may itself be a link into another cache (a private models root that
+    points at the Hub cache): the layout is then checked in the cache that really holds the repository."""
+    try:
+        resolved = Path(candidate).resolve()
+        snapshot = Path(snapshot_path).resolve()
+        cache = Path(cache_root).resolve()
+        if not resolved.is_file():
+            return False
+        if resolved.is_relative_to(snapshot):
+            return True
+        for trusted in trusted_paths:
+            trusted = Path(trusted).resolve()
+            if resolved == trusted or (trusted.is_dir() and resolved.is_relative_to(trusted)):
+                return True
+        parts = Path(snapshot_path).parts
+        if len(parts) < 3 or not parts[-3].startswith("models--") or parts[-2] != "snapshots":
+            return False
+        repo_root = (cache / parts[-3]).resolve()  # the configured root's entry, wherever it really lives
+        real_cache = repo_root.parent
+        if snapshot != repo_root / "snapshots" / parts[-1]:
+            return False
+        repo_blobs = repo_root / "blobs"
+        if repo_blobs.is_symlink():
+            return False
+        repo_blob_root = repo_blobs.resolve()
+        if repo_blob_root.is_relative_to(repo_root) and resolved.is_relative_to(repo_blob_root):
+            name = resolved.relative_to(repo_blob_root).parts
+            if len(name) == 1 and re.fullmatch(r"[0-9a-f]{64}", name[0]):
+                return True
+        shared_blob_root = (real_cache / "blobs").resolve()
+        if shared_blob_root.is_relative_to(real_cache) and resolved.is_relative_to(shared_blob_root):
+            parts = resolved.relative_to(shared_blob_root).parts
+            return len(parts) == 2 and re.fullmatch(r"[0-9a-f]{64}", parts[1]) is not None and parts[0] == parts[1][:2]
+        return False
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _cached_weight_paths(
+    path: Path,
+    port: str,
+    gguf_file: str | None = None,
+    *,
+    cache_root: Path,
+    trusted_paths=(),
+) -> list[Path] | None:
+    """Validated weight files in a snapshot, or None when its index or files are incomplete."""
     if gguf_file:
-        paths = [path / gguf_file]
+        relative = Path(gguf_file)
+        if relative.is_absolute() or ".." in relative.parts:
+            return None
+        paths = [path / relative]
     elif port == "GGUF":
         paths = list(path.glob("*.gguf"))
     elif (path / "model.safetensors.index.json").exists():
         try:
             index = json.loads((path / "model.safetensors.index.json").read_text(encoding="utf-8"))
-            paths = [path / name for name in set(index["weight_map"].values())]
+            names = set(index["weight_map"].values())
+            if not names or any(
+                not isinstance(name, str)
+                or Path(name).is_absolute()
+                or ".." in Path(name).parts
+                or not (path / name).absolute().is_relative_to(path.absolute())
+                for name in names
+            ):
+                return None
+            paths = [path / name for name in names]
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return None
     else:
         paths = [p for p in path.glob("*.safetensors") if not _optional(p.name)]
-    return paths if paths and all(p.is_file() for p in paths) else None
+    return paths if paths and all(_contained_weight_path(p, path, cache_root, trusted_paths) for p in paths) else None
 
 
 def download(v: Variant, cache_dir: Path, tqdm_class=None, revision: str | None = None) -> str:
@@ -690,17 +1005,18 @@ def download(v: Variant, cache_dir: Path, tqdm_class=None, revision: str | None 
 
 def downloaded_bytes(v: Variant, cache_dir: Path) -> int | None:
     """Bytes of the variant's weights in the selected cache, None if not downloaded."""
-    path = is_downloaded(v, cache_dir)
-    if path is None:
+    validated = _validated_download(v, cache_dir)
+    if validated is None:
         return None
-    if v.gguf_file:
-        return (path / v.gguf_file).stat().st_size
-    return sum(file.stat().st_size for file in path.glob("*.safetensors"))
+    _path, weights = validated
+    return sum(weight.stat().st_size for weight in weights)
 
 
 def delete(v: Variant, cache_dir: Path) -> int:
     """Remove the variant from the selected cache and return the bytes freed. GGUF repositories hold several
     variants, so only the variant's .gguf file goes, and the whole repository once no .gguf file is left."""
+    if v.local_dir is not None:
+        return 0
     from huggingface_hub import scan_cache_dir
     from huggingface_hub.errors import CacheNotFound
 
@@ -713,32 +1029,70 @@ def delete(v: Variant, cache_dir: Path) -> int:
         return 0
     freed = 0
     if v.gguf_file:
-        files = [f for revision in repo.revisions for f in revision.files]
-        for file in files:
-            if file.file_name != v.gguf_file:
+        target_name = Path(v.gguf_file).as_posix()
+        if Path(v.gguf_file).is_absolute() or ".." in Path(v.gguf_file).parts:
+            return 0
+        files = [
+            (file, file.file_path.relative_to(revision.snapshot_path).as_posix())
+            for revision in repo.revisions
+            for file in revision.files
+        ]
+        repo_blob_root = Path(cache_dir) / f"models--{v.repo.replace('/', '--')}" / "blobs"
+        try:
+            cache_root = Path(cache_dir).resolve()
+            blob_root = repo_blob_root.resolve()
+            owns_blobs = not repo_blob_root.is_symlink() and blob_root.is_relative_to(cache_root)
+        except (OSError, RuntimeError):
+            owns_blobs = False
+
+        def referenced_elsewhere(file_path, blob_target):
+            for other, _other_name in files:
+                if other.file_path == file_path or not other.file_path.exists():
+                    continue
+                try:
+                    if other.blob_path.resolve() == blob_target:
+                        return True
+                except (OSError, RuntimeError):
+                    return True
+            return False
+
+        for file, relative_name in files:
+            if relative_name != target_name:
                 continue
             file_path, blob_path = file.file_path, file.blob_path
-            same_path = file_path.resolve() == blob_path.resolve()
             try:
                 size = file_path.stat().st_size
+                file_target, blob_target = file_path.resolve(), blob_path.resolve()
             except FileNotFoundError:
-                size = 0
-            referenced = any(
-                other.file_name != file.file_name
-                and other.blob_path.resolve() == blob_path.resolve()
-                and other.file_path.exists()
-                for other in files
-            )
+                file_path.unlink(missing_ok=True)
+                continue
+            except (OSError, RuntimeError):
+                continue
+            referenced = referenced_elsewhere(file_path, blob_target)
+            if file_path == blob_path and referenced:
+                continue
             file_path.unlink(missing_ok=True)
-            if not referenced:
-                if not same_path and blob_path.exists():
-                    size = blob_path.stat().st_size
-                    blob_path.unlink()
+            if file_target != blob_target:
                 freed += size
-        cache = scan_cache_dir(cache_dir)
-        repo = next((r for r in cache.repos if r.repo_id == v.repo and r.repo_type == "model"), None)
-        if repo is None or any(f.file_name.lower().endswith(".gguf") for rev in repo.revisions for f in rev.files):
+            elif referenced:
+                continue
+            elif file_path == blob_path:
+                freed += size
+            elif owns_blobs and blob_target.is_relative_to(blob_root):
+                blob_path.unlink(missing_ok=True)
+                freed += size
+        remaining_cache = scan_cache_dir(cache_dir)
+        remaining_repo = next(
+            (r for r in remaining_cache.repos if r.repo_id == v.repo and r.repo_type == "model"), None
+        )
+        if remaining_repo is not None and any(
+            f.file_name.lower().endswith(".gguf") for rev in remaining_repo.revisions for f in rev.files
+        ):
             return freed
+        if remaining_repo is None:
+            cache.delete_revisions(*[r.commit_hash for r in repo.revisions]).execute()
+            return freed
+        cache, repo = remaining_cache, remaining_repo
     freed += repo.size_on_disk
     cache.delete_revisions(*[r.commit_hash for r in repo.revisions]).execute()
     return freed

@@ -3,6 +3,8 @@ downloaded bf16 model in basal-ui's process."""
 
 import pytest
 
+from tests.e2e.support import LOAD_TIMEOUT
+
 EXTERNAL = ("ollama", "llamacpp")  # need a service of their own
 
 
@@ -44,7 +46,8 @@ def test_two_engine_modes_agree_and_their_memory_is_released(ui, bf16_model):
     modes = [default, others[0]]  # the serving engine is the reference
     committed = ui.status()["memory"]["committed_bytes"]
     body = {"id": model_id, "kind": "modes", "modes": modes, "n": 44, "lat_n": 10}
-    result = ui.run_job("/api/benchmark", body, "benchmark")["result"]
+    # Each execution mode loads and measures the entire set in sequence.
+    result = ui.run_job("/api/benchmark", body, "benchmark", timeout=len(modes) * LOAD_TIMEOUT)["result"]
     rows = {r["mode"]: r for r in result["modes"]}
     assert set(rows) == set(modes) and not [r for r in rows.values() if "error" in r], rows
     assert rows[modes[0]].get("agree") is None and rows[modes[1]]["agree"] >= 0.9  # the same decisions, mostly

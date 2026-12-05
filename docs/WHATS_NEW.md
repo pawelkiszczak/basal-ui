@@ -1,14 +1,143 @@
-# Unreleased
+# 0.2.0
 
-- Add contributor names and GitHub nicknames to the main README, with full attribution linked in CONTRIBUTORS.
-- Confirm the published 0.1.0 installation instructions and record the final stable stage, main CI and publication
-  evidence. These documentation-only updates do not replace the v0.1.0 tag or its PyPI artifacts.
+This release adds model orchestration, scheduled inference, and new ways to build, serve and revisit Decisions.
 
-- Correct the Backend Inference test persistence regression to distinguish user data from read-lock sidecars.
-  Read-only Stats polling must not count private Decisions or change settings, history or persisted statistics.
-  Runtime behavior is unchanged.
+- Keep persistence primitives in `basal_ui.storage`, share History's media-context walker, and retain key digests in Gateway-owned state.
 
-- Run the CI matrix after merges to `stage` and `main`.
+## Release validation
+
+- Run lint, the supported OS/Python/Engine unit matrix and a clean-wheel startup check on promotion PRs and release heads.
+- Require exact-commit CPU, MLX and CUDA qualification receipts before publication. Full real-model/browser suites retain skipped-path reasons; missing feature coverage, a newer failed qualification or an open release-blocking issue prevents publication.
+- Include the API route modules in the wheel and source distribution so installed copies can start.
+- Wait for the current Decision or Batch result in browser qualification, and drain timed-out jobs before later tests use the shared app.
+- Run the full-context truncation check in FP32 on CPU with BF16 weights, keeping the same context and History checks.
+
+## Interface
+
+- Restore high-contrast keyboard focus, complete tab and toggle accessibility states, and preserve focus across editor updates.
+- Share popover surfaces across Tools, Appearance and Playground Request settings. Escape closes either header menu and restores focus, theme selection returns focus to Appearance, Space remains the native checkbox toggle, and Enter on a form checkbox does not submit the form. [Tools in light English](images/issue-144-controls.png) and [Appearance in dark Polish](images/issue-144-appearance-dark-pl.png).
+- Define an explicit `BasalUI` namespace, keyed list reconciliation, and shared request-validation helpers.
+- Serialize Scheduled Batch across instances sharing settings, compact malformed History rows at rotation, and improve
+  Cascade name validation, dialog accessibility, and Polish start errors.
+- Require OpenTelemetry API 1.45.2 or newer to address CVE-2026-126360.
+- Cancel Attach while it waits for a base download, recover History through Clear when rows are malformed, and
+  keep Comparison model labels out of gateway metrics. Scheduled Batch retains interrupted inputs for restart.
+- Keep wildcard-bound UI requests same-origin for mutations; validate hosts before guards and gateway credentials, and
+  escape untrusted UI metadata and usage values.
+- Remove colliding Polish translations and enforce duplicate-key, message-code, HTML-safety and plural-copy checks.
+- Harden Inspection, Benchmark, Calibration and Scheduled Batch lifecycles; preserve retries and stream validated Batch output.
+- Allow Inspector and Backend manager injection through `create_app(...)`; register API groups through dedicated routers with shared route helpers and stable coded errors.
+
+## Models and inference
+
+- Filter **All models** by name, download/load state, model compatibility, run availability and memory fit; clear all filters in one action. Setup and Unload use the shared secondary-action styling.
+- Show a translated, screen-reader-announced pending status during initial loading and foreground actions, including while sending a Decision. See the [English](images/loading-progress.png) and [Polish](images/loading-progress-pl.png) captures.
+- Create named escalation and Blend [Cascades](USAGE.md#cascades) from ready local models. Escalation supports an
+  optional chat fallback. Playground and API responses identify the answering tier. Blend and fallback answers carry
+  no automation certificate. Escalation without fallback also works in Batch.
+- Attach [external Decision servers](USAGE.md#decision-servers-and-comparison-models) for Comparison in the Playground
+  and Batch. History records the originating server, and Comparison confidence is uncalibrated.
+- Attach curated chat models such as `Qwen/Qwen3-4B` using the Engine. Attached models appear in the Library while
+  their calibration and compatibility are validated separately. [Attached models](USAGE.md#attached-models)
+- Fine-tune on labelled Decisions with private inputs and outputs, cancellable training, held-out reports,
+  base-associated adapter selection, and guarded cleanup. The host must support private adapter output.
+- Schedule Batch over folders of JSONL files with local-time intervals, protected outputs, and run history. On Engines
+  with Batch resume support, choose Resume or Restart after an interruption. Set the unanswered-line limit and use
+  Engine question presets with automatic, Polish or English wording. [Batch](USAGE.md#batch)
+- Discard stale Batch row responses when a new run or result replaces the table.
+- Keep download failures visible without disrupting status, refuse new jobs after shutdown begins, enforce memory limits
+  during restarts, and reap Backend and Engine add-on test processes reliably.
+
+- Keep restart memory reserved through child termination, preserve Backend restore snapshots, and let cancellation and add-on
+  cleanup finish while inventory probes or descendant processes are still active.
+
+- Preserve Backend test history on rejected starts, evict records whose pinned snapshots are gone when capacity is full,
+  and reuse one hardware sample per inventory response.
+
+- Explain each Suggested card's compatibility, memory-fit and slot-ranking reasons. Keep **Browse all models** available
+  when no suggestion qualifies; memory estimates are labeled advisory. [Model suggestions](USAGE.md#browser-app-pick-a-model-for-your-hardware-and-try-it)
+
+## Playground and History
+
+- Keep microphone recording active when clicking passive Playground content.
+- Build Decisions with editable Engine question sets, conditional questions, answer sets, abstention targets,
+  and experimental rank questions when the installed Engine provides them.
+- Fetch a public HTTP(S) page into editable State with provenance. Replay restores the recorded State without a
+  second fetch and preserves native question fields and truncation details.
+- Generate API examples beside the request inputs and copy the displayed snippet with its own control.
+- Keep SPA status and Logs polling resilient and bounded, refresh loaded-model controls without losing focus, and harden
+  Schedule, Fine-tune, Choice editor, marked-element and Inspection interactions.
+- Record a microphone clip as PCM WAV in the Playground. History can retain bounded audio copies when explicitly
+  enabled, and Replay retrieves retained clips on demand. [Recording audio](USAGE.md#recording-audio-in-the-playground)
+- Keep the Playground media picker within its panel and wrap full selected filenames; style **Compare models** as a
+  secondary action.
+- Import MCP tool catalogues into tool questions and shortlist locally. Import request and load presets from public URLs.
+- Keep Load options tied to the latest model and dialog, including immediate reopen. Send Engine errors to the matching
+  question cards, distinguish overload, and retain persistent error toasts.
+
+## Engine, calibration, and operations
+
+- Support Engine `>=2.4.1,<2.9` with a source pin of **2.8.0**. Capabilities are probed at runtime. Release CI covers
+  Engine 2.4.1, 2.5.0, 2.5.1, 2.6.0, and 2.8.0 on Ubuntu and macOS. Other Engine versions admitted by
+  the range are outside this matrix.
+- Hardware and model profiles without release validation include CUDA fast-exit, vLLM Thinking, and Pico BF16.
+- CUDA qualification fixes (NVIDIA DGX Spark, [#2](https://github.com/pawelkiszczak/basal-ui/issues/2)): offer
+  `--mode fast-exit` only for checkpoints that ship `exit_heads/heads.pt`; accept a group-writable models directory
+  for fine-tuning when the group is the owner's private group (Ubuntu's umask 0002); write the vLLM Thinking log under
+  basal-ui's settings directory instead of the working directory; wait `BASAL_E2E_LOAD_TIMEOUT` for model starts in the
+  page tests; document the Python headers `--mode fast` needs on Linux.
+- Load options follow the installed Engine's CLI. They include long-lane and SOAM choices, server limits, second reads,
+  prepared kernels, graph memory, quantization, cache controls, and MLX options where supported. Earlier Saved settings
+  and presets are migrated. Prepared kernels are optional for a cached model. [Load options](USAGE.md#load-options)
+- Fit Calibration using one snapshot of the model revision, Execution mode, and prompt layout. Keep compatible shipped
+  thresholds, inspect conformal levels, and preserve layout when refitting saved rows. Calibration warnings identify
+  mismatches and invalid metadata. Benchmarks include the Identity gate, option-order checks, and active adapter/MLX
+  settings where supported. [Calibration and benchmarks](USAGE.md#custom-calibration)
+- Explain the choice between Shipped and Selected calibration with an accessible worked example of the Engine's
+  temperature scaling, labelled input and how to return to Shipped calibration.
+- Use API-server MCP model routing on supported Engines. Gateway forwarding preserves typed errors and Retry-After,
+  reports upstream read timeouts as 504, and cancels forwarding on disconnect. The Dashboard reports stalled calls and
+  lane counts. Admins can read Prometheus metrics at `/metrics`. [API reference](API.md)
+- Harden API request and media validation, keep gateway metrics and lifecycle status accurate, and bound URL-fetch workers.
+- Centralize process-group startup, cancellation and reaping in `basal_ui.processes`; share Fleet maintenance blockers between directory and Engine add-on guards.
+- Show live host RAM, discrete GPU and Fleet RSS on Dashboard, plus Ollama's locally reported loaded models and memory;
+  identify unavailable context and cache breakdowns without treating context token limits as bytes or double-counting
+  unified memory.
+- Show live host RAM, discrete GPU and Fleet model RSS on Dashboard; identify unavailable context and cache breakdowns
+  without treating Engine context token limits as bytes or double-counting unified memory. LM Studio adds loaded model
+  identity from its local API and process RSS, including runtime overhead when the API is unavailable.
+  without treating Engine context token limits as bytes or double-counting unified memory. Show confirmed SGLang models
+  and process RSS, without treating KV-pool token counts or memory fractions as byte measurements.
+  [Live memory](USAGE.md#sglang-memory-observation)
+  without treating Engine context token limits as bytes or double-counting unified memory.
+- Add dated Dashboard traffic ranges with compact, persisted Decision aggregates and offline gaps. Keep lifetime Usage as
+  the source of All time totals, and remember the existing 1-second refresh cadence or choose 2, 5, 15 or 30 seconds.
+- Harden private persistence and improve accuracy across traffic, model catalogs, hardware detection, History audio, and load-option validation.
+- Sample dated memory totals by runtime on the server while Dashboard is closed; view coverage and gaps beside traffic
+  using the same saved time range. [Memory history](USAGE.md#dashboard)
+- Show oMLX's confirmed loaded models and measured hot and disk-backed cache when its admin API is available. Fall back
+  to its loaded-model count and memory estimate from health. Label process RSS as including runtime overhead and mark
+  unavailable details explicitly.
+- Show confirmed vLLM model ids and available process RSS and KV-cache usage on Dashboard without treating cache
+  percentages as bytes. [Live memory](API.md#local-app-management-api)
+- Keep admin credentials out of child processes, authenticate the Batch proxy per job, and bound Comparison requests by
+  time and response size. Reserve Cascade ports through spawn and validate router health. Reject symlinked scheduled
+  inputs and outputs, and keep Attached models removable after changing the models directory.
+- Keep status snapshots coherent across model unloads, return Cascade error codes at the API top level, and reject
+  unsupported text codecs at the Fetch boundary.
+- Keep shutdown responsive while draining workers, delete Attached model files outside the Fleet lock, and return clear
+  client errors for stale Saved load settings and invalid route inputs.
+- Enforce the microphone recording size limit while chunks arrive, before buffering and decoding the full recording.
+- Group the API server's MCP setting with dependency availability, the `/mcp` endpoint and a copy-ready client snippet;
+  explain how to install the optional extra when it is missing. [API server](USAGE.md#api-server)
+- Unload idle models after a configurable timeout while preserving remembered loads. Local model children start with
+  detached stdin. Startup errors show a bounded log excerpt, with full output available in Logs.
+- Preserve discovered Comparison models when an upstream returns a malformed listing.
+- Improve keyboard navigation, zoom, responsive layouts, hover behavior, colour contrast, and Polish localization.
+  Inspect follows the saved language and supports keyboard History activation, reduced motion, and forced colors.
+- Run the release CI matrix after merges to `stage` and `main`. [Release process](../CONTRIBUTING.md#releasing)
+- Require successful `ci-ok` for the tagged commit before publishing, check all declared wheel package data, and
+  smoke-install both wheel and source distributions.
 
 # 0.1.0
 
@@ -90,7 +219,9 @@ recorded separately; stable versioning does not certify untested hardware or mod
   shutdown cancels jobs, ends their private children and waits up to 30 s for them, while leaving the event loop free
   to finish inspection workers; a process-group member that ignores SIGTERM is killed; a full disk no longer fails an
   answered decision (it is logged instead); resetting statistics discards older unflushed counts from other instances
-  without losing Decisions recorded after the reset; invalid settings JSON is never overwritten.
+  without losing Decisions recorded after the reset; invalid settings JSON is never overwritten. Attached-model download
+  cancellation is prompt; malformed route inputs return 400, job reservations hand off atomically, and add-on maintenance
+  blocks conflicting model actions.
 - **State and UI correctness:** revoked API keys stop working even when the settings filename contains glob characters;
   History preserves structured context during media redaction and preserves its live records when clearing fails;
   delayed calibration responses cannot replace another model's controls or apply its selection to the wrong model.
