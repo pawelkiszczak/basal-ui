@@ -8,7 +8,7 @@ browser = test_pages.browser
 page = test_pages.page
 
 
-def test_scheduled_and_manual_batch_in_browser(page, ui, text_model, tmp_path):
+def test_scheduled_and_manual_batch_in_browser(page, ui, text_model, tmp_path, request):
     inputs, outputs = tmp_path / "inputs", tmp_path / "outputs"
     inputs.mkdir()
     outputs.mkdir()
@@ -31,7 +31,17 @@ def test_scheduled_and_manual_batch_in_browser(page, ui, text_model, tmp_path):
     page.fill("#scheduleDaily", "10:30")
     page.click("#scheduleCheck")
     test_pages.sync_api.expect(page.locator("#scheduleCheckResult")).to_contain_text("Folders are ready")
-    page.click("#scheduleForm button[type=submit]")
+    with page.expect_response(lambda r: r.url.endswith("/api/schedules") and r.request.method == "POST") as created:
+        page.click("#scheduleForm button[type=submit]")
+    assert created.value.ok, created.value.text()
+    schedule_id = created.value.json()["id"]
+
+    def cleanup():
+        ui.delete(f"/api/schedules/{schedule_id}")
+        if ui.delete("/api/batch"):
+            ui.wait_job("batch")
+
+    request.addfinalizer(cleanup)
     test_pages.sync_api.expect(page.locator("[data-action=run]")).to_be_visible()
     assert ui.get("/api/schedules")["schedules"][0]["interval"] == {"daily_at": "10:30"}
     page.click("[data-action=preview]")
@@ -43,9 +53,9 @@ def test_scheduled_and_manual_batch_in_browser(page, ui, text_model, tmp_path):
     page.wait_for_function(
         "path => statusCache?.jobs?.batch?.phase === 'done' && statusCache.jobs.batch.result?.output === path",
         arg=str(scheduled_output),
+        timeout=test_pages.LOAD_WAIT,
     )
     assert scheduled_output.is_file()
-    schedule_id = ui.get("/api/schedules")["schedules"][0]["id"]
     ui.post(f"/api/schedules/{schedule_id}/run")
     run = ui.get(f"/api/schedules/{schedule_id}/runs")["runs"][0]
     assert (run["rows"], run["errors"]) == (1, 0)
@@ -58,6 +68,7 @@ def test_scheduled_and_manual_batch_in_browser(page, ui, text_model, tmp_path):
     page.wait_for_function(
         "path => statusCache?.jobs?.batch?.phase === 'done' && statusCache.jobs.batch.result?.output === path",
         arg=str(tmp_path / "manual.answers.jsonl"),
+        timeout=test_pages.LOAD_WAIT,
     )
     test_pages.sync_api.expect(page.locator("#downloadBatch")).to_be_visible()
     assert (tmp_path / "manual.answers.jsonl").is_file()

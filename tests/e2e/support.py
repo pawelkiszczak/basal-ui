@@ -183,7 +183,12 @@ class UI:
     def run_job(self, path, body, kind, timeout=LOAD_TIMEOUT):
         """Start a job, wait for it; -> its final state, which must be done."""
         self.post(path, body)
-        job = self.wait_job(kind, timeout)
+        try:
+            job = self.wait_job(kind, timeout)
+        except AssertionError:
+            self.delete(path)
+            self.wait_job(kind)
+            raise
         assert job["phase"] in ("done", "done_with_warnings"), f"{kind} ended {job['phase']}: {job['error']}"
         return job
 
