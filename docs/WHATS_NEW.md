@@ -9,6 +9,7 @@ This release adds model orchestration, scheduled inference, and new ways to buil
 - Run lint, the supported OS/Python/Engine unit matrix and a clean-wheel startup check on promotion PRs and release heads.
 - Require exact-commit CPU, MLX and CUDA qualification receipts before publication. Full real-model/browser suites retain skipped-path reasons; missing feature coverage, a newer failed qualification or an open release-blocking issue prevents publication.
 - Include the API route modules in the wheel and source distribution so installed copies can start.
+- Wait for the current Decision or Batch result in browser qualification, and drain timed-out jobs before later tests use the shared app.
 
 ## Interface
 
