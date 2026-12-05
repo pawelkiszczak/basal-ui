@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from basal_ui.engine import feature
+from basal_ui.fleet import READ_TIMEOUT_S
 from basal_ui.options import MODE_ORDER
 from tests.e2e.support import CHOICE, EXAMPLES, LOAD_TIMEOUT, UI, advanced_requests, free_port
 
@@ -31,6 +32,7 @@ VIEWS = {
 }
 MANAGER_TABS = ("library", "usage", "benchmarks", "calibration")
 WAIT = 120_000  # ms: a decision of a large model
+DECISION_WAIT = (READ_TIMEOUT_S + 5) * 1000  # let the server report its own timeout
 LOAD_WAIT = LOAD_TIMEOUT * 1000  # ms: a model start (BASAL_E2E_LOAD_TIMEOUT; --mode fast compiles for minutes)
 
 
@@ -764,8 +766,9 @@ def test_the_playground_builds_sends_and_renders_each_question_type(page, text_m
     built = page.evaluate("() => buildRequest()")
     assert built["state"] == request_["state"]
     assert built["questions"] == request_["questions"]  # exactly the request: the builder never rewrites it
-    page.click("#sendButton")
-    page.wait_for_selector("#results article.answer")
+    with page.expect_response(lambda r: r.url.endswith("/api/decide"), timeout=DECISION_WAIT) as decision:
+        page.click("#sendButton")
+    assert decision.value.ok, decision.value.text()
     sync_api.expect(page.locator("#decideError")).to_be_hidden()
     articles = page.locator("#results article.answer")
     sync_api.expect(articles).to_have_count(len(request_["questions"]))
@@ -1353,7 +1356,7 @@ def test_safety_strip_and_inspect_button_on_a_decision(page, ui, text_model):
     page.click("#sendButton")
     strip = page.locator("#results .chips.safety")
     sync_api.expect(strip.first).to_contain_text(
-        re.compile("Automatable|Below the certified|No certificate|uncalibrated|calibrated")
+        re.compile("Automatable|Below the certified|No certificate|uncalibrated|calibrated"), timeout=DECISION_WAIT
     )
     sync_api.expect(page.locator("#inspectDecision")).to_be_visible()
     if "context" in (ui.model(text_model["id"])["entry"] or {}):  # the meter needs the engine's context policy
@@ -1427,16 +1430,27 @@ def test_models_tabs_and_manager_loaded_section(page, text_model):
     sync_api.expect(page.locator("#suggestedTab")).to_have_attribute("aria-selected", "true")
 
 
-def test_batch_view_runs_a_file_and_lists_the_answers(page, text_model, tmp_path):
+def test_batch_view_runs_a_file_and_lists_the_answers(page, ui, text_model, tmp_path):
     view(page, "batch")
     page.select_option("#batchModel", text_model["id"])
     page.fill("#batchInput", str(EXAMPLES / "questions.jsonl"))
-    page.fill("#batchOutput", str(tmp_path / "answers.jsonl"))
+    output = str(tmp_path / "answers.jsonl")
+    page.fill("#batchOutput", output)
     page.fill("#batchConcurrency", "4")
-    page.click("#runBatch")
-    sync_api.expect(page.locator("#downloadBatch")).to_be_visible()
-    sync_api.expect(page.locator("#batchRows tbody tr")).to_have_count(20)
-    sync_api.expect(page.locator("#batchSummary")).to_contain_text("20 items")
+    with page.expect_response(lambda r: r.url.endswith("/api/batch") and r.request.method == "POST") as started:
+        page.click("#runBatch")
+    assert started.value.ok, started.value.text()
+    try:
+        job = ui.wait_job("batch")
+        assert job["phase"] == "done", job
+        assert job["result"]["output"] == output
+        sync_api.expect(page.locator("#batchSummary")).to_contain_text(output, timeout=WAIT)
+        sync_api.expect(page.locator("#downloadBatch")).to_be_visible()
+        sync_api.expect(page.locator("#batchRows tbody tr")).to_have_count(20, timeout=WAIT)
+        sync_api.expect(page.locator("#batchSummary")).to_contain_text("20 items")
+    finally:
+        ui.delete("/api/batch")
+        ui.wait_job("batch")
 
 
 @pytest.mark.parametrize("start_action", ["run", "restart"])
@@ -1674,27 +1688,31 @@ def test_inspect_view_embeds_basal_viz_and_explains_a_playground_decision(page, 
     view(page, "inspect")
     page.select_option("#inspectModel", bf16_model["id"])
     page.click("#startInspect")
-    frame_el = page.locator("#vizFrame")
-    sync_api.expect(frame_el).to_be_visible(timeout=600_000)
-    frame = page.frame_locator("#vizFrame")
-    sync_api.expect(frame.locator("#modelchip")).to_contain_text(bf16_model["id"])
-    view(page, "playground")
-    request = {**CHOICE, "state": "Umowa podpisana 3 marca 2025.", "facts": "auto", "lang": "pl"}
-    page.evaluate("r => setRequest(r)", request)
-    page.click("#sendButton")
-    page.click("#inspectDecision")
-    sync_api.expect(page.locator("#pageTitle")).to_have_text("Inspect")
-    sync_api.expect(frame.locator("#out .result").first).to_be_visible()
-    sync_api.expect(frame.locator("#out")).to_contain_text("Do którego działu")
-    sync_api.expect(frame.locator("#out .result").first).to_contain_text("Polish prompt")
-    sync_api.expect(frame.locator("#out .result .prompt")).to_contain_text("Fakty pomocnicze")
-    notice = page.locator("#inspectNotice")
-    sync_api.expect(notice).to_be_visible()
-    if page.input_value("#playgroundModel") != bf16_model["id"]:  # the served decision came from other weights
-        sync_api.expect(notice).to_contain_text("weights: served")
-    page.click("#stopInspect")
-    sync_api.expect(frame_el).to_be_hidden()
-    assert ui.get("/api/inspect")["state"] == "idle"
+    try:
+        frame_el = page.locator("#vizFrame")
+        sync_api.expect(frame_el).to_be_visible(timeout=600_000)
+        frame = page.frame_locator("#vizFrame")
+        sync_api.expect(frame.locator("#modelchip")).to_contain_text(bf16_model["id"])
+        view(page, "playground")
+        request = {**CHOICE, "state": "Umowa podpisana 3 marca 2025.", "facts": "auto", "lang": "pl"}
+        page.evaluate("r => setRequest(r)", request)
+        page.click("#sendButton")
+        page.click("#inspectDecision", timeout=DECISION_WAIT)
+        sync_api.expect(page.locator("#pageTitle")).to_have_text("Inspect")
+        sync_api.expect(frame.locator("#out .result").first).to_be_visible(timeout=DECISION_WAIT)
+        sync_api.expect(frame.locator("#out")).to_contain_text("Do którego działu")
+        sync_api.expect(frame.locator("#out .result").first).to_contain_text("Polish prompt")
+        sync_api.expect(frame.locator("#out .result .prompt")).to_contain_text("Fakty pomocnicze")
+        notice = page.locator("#inspectNotice")
+        sync_api.expect(notice).to_be_visible()
+        if page.input_value("#playgroundModel") != bf16_model["id"]:  # the served decision came from other weights
+            sync_api.expect(notice).to_contain_text("weights: served")
+        page.click("#stopInspect")
+        sync_api.expect(frame_el).to_be_hidden()
+        assert ui.get("/api/inspect")["state"] == "idle"
+    finally:
+        if ui.get("/api/inspect")["state"] != "idle":
+            ui.delete("/api/inspect")
 
 
 def test_the_inspect_handoff_names_every_difference_and_refuses_what_it_cannot_explain(page, text_model):
@@ -3054,7 +3072,6 @@ def test_comparison_server_keyboard_attach_and_detach(page, child, tmp_path):
     child.gate.clear()
     try:
         page.locator("#dt-run").click()
-        page.wait_for_function("() => document.querySelector('#decisionCompare .dt-model-result:first-child .dt-raw')")
         assert child.post_started.wait(10)
         sync_api.expect(page.locator("#decisionCompare .dt-model-result").nth(1)).to_have_attribute(
             "data-running", "true"
@@ -3065,7 +3082,9 @@ def test_comparison_server_keyboard_attach_and_detach(page, child, tmp_path):
         child.reply_status = 500
         child.gate.set()
         sync_api.expect(page.locator("#decisionCompare .dt-model-result").nth(1).locator(".error-box")).to_be_visible()
-        sync_api.expect(page.locator("#decisionCompare .dt-model-result").first.locator(".dt-raw")).to_be_visible()
+        sync_api.expect(page.locator("#decisionCompare .dt-model-result").first.locator(".dt-raw")).to_be_visible(
+            timeout=DECISION_WAIT
+        )
     finally:
         child.gate.set()
     child.reply_status = 200
