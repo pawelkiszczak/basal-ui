@@ -47,9 +47,12 @@ def test_act_below_the_certified_threshold_is_deferred_to_a_person(ui, text_mode
     assert record["deferred"] is answer["deferred"]
 
 
-def test_a_state_over_the_context_is_truncated_and_flagged(ui, text_model):
+def test_a_state_over_the_context_is_truncated_and_flagged(ui, text_model, hardware):
     model_id = text_model["id"]
     options = {"request_timeout": LOAD_TIMEOUT} if serve_option("--request-timeout") else {}
+    if hardware["platform"] == "cpu" and text_model["port"] == "bf16" and serve_option("--dtype"):
+        # Exercise the full context policy without timing out on slow CPU BF16 attention.
+        options["dtype"] = "float32"
     try:
         limit = known_context_limit(ui.load(model_id, options))
         body = {"state": long_state(limit), "questions": {"q": {"type": "noul", "instructions": "Czy to umowa najmu?"}}}
