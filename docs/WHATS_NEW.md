@@ -10,6 +10,7 @@ This release adds model orchestration, scheduled inference, and new ways to buil
 - Require exact-commit CPU, MLX and CUDA qualification receipts before publication. Full real-model/browser suites retain skipped-path reasons; missing feature coverage, a newer failed qualification or an open release-blocking issue prevents publication.
 - Include the API route modules in the wheel and source distribution so installed copies can start.
 - Wait for the current Decision or Batch result in browser qualification, and drain timed-out jobs before later tests use the shared app.
+- Run the full-context truncation check in FP32 on CPU with BF16 weights, keeping the same context and History checks.
 
 ## Interface
 
