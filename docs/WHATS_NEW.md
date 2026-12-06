@@ -13,6 +13,7 @@ This release adds model orchestration, scheduled inference, and new ways to buil
 - Run the full-context truncation check in FP32 on CPU with BF16 weights, keeping the same context and History checks.
 - Use the FP32 eager reference for CPU mode comparisons, and isolate Comparison fixtures from later browser checks.
 - Wait for the intended calibration response and keep the failed-load fixture in the catalog across browser refreshes.
+- Let navigation colors settle before checking that touch taps do not leave a hover style behind.
 
 ## Interface
 
