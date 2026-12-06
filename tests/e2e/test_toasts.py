@@ -81,16 +81,28 @@ def test_failed_load_toast_is_visible(ui):
         browser = playwright.chromium.launch()
         context = browser.new_context(viewport={"width": 1440, "height": 900}, device_scale_factor=2)
         page = context.new_page()
-        page.goto(ui.url)
-        page.wait_for_function("() => statusCache && (catalogData || modelCatalogError)")
-        page.evaluate("""() => {
-            clearTimeout(pollTimer);
-            modelData = [{id: 'synthetic/model', family: 'Synthetic', tier: 'Test', label: 'Test',
-                downloaded: true, runnable: true, media_mode: false, media: [], downloaded_bytes: 0}];
-            renderDiskModels();
-            showView('manager');
-        }""")
+        catalog = {
+            "models": [
+                {
+                    "id": "synthetic/model",
+                    "repo": "synthetic/model",
+                    "family": "Synthetic",
+                    "tier": "Test",
+                    "port": "bf16",
+                    "label": "Test",
+                    "downloaded": True,
+                    "runnable": True,
+                    "media": [],
+                    "downloaded_bytes": 0,
+                }
+            ],
+            "recommendation_backend": "automatic",
+            "recommendation_backends": [{"id": "automatic", "name": "Automatic"}],
+            "recommendation_note": "",
+        }
+        page.route("**/api/models?**", lambda route: route.fulfill(json=catalog))
         page.route("**/api/load", lambda route: route.fulfill(status=500, json={"detail": "Synthetic load failure"}))
+        page.goto(ui.url + "/#manager/library")
         with page.expect_request("**/api/load"):
             page.locator('#diskModels .load-model[data-id="synthetic/model"]').click()
         error = page.locator(".toast.error")
