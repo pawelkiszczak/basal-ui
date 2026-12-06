@@ -540,6 +540,8 @@ def test_calibration_error_and_mismatch_states_keep_focus(page):
     }
     page.route("**/api/calibrations?*", lambda route: route.fulfill(json=data))
     test_pages.manager_tab(page, "calibration")
+    page.wait_for_function("() => document.querySelector('#calibrationModel').value")
+    page.evaluate("() => loadCalibrations()")
     files = page.locator("#calibrationFiles")
     test_pages.sync_api.expect(files).to_contain_text("certified thresholds will not apply")
     assert page.locator("#runCalibration").is_disabled()
