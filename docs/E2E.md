@@ -43,9 +43,10 @@ A fixture with no model on disk skips its tests; `BASAL_E2E_DOWNLOAD=1` download
 3.2 GB: runnable on CUDA, Apple Silicon and the CPU) through basal-ui's Download button instead. Other variables:
 `BASAL_E2E_MODELS_DIR` (the models directory to use; default: basal-ui's default, the Hugging Face cache) and
 `BASAL_E2E_LOAD_TIMEOUT` (seconds for a model start or a job; default 1800, since `--mode fast` compiles for minutes).
-The mode comparison budgets this time per execution mode. The full-context truncation test uses it as the Engine's
-request timeout when supported. On CPU it runs BF16 weights in FP32 where supported, keeping the model's original
-context limit and the same truncation and History assertions.
+The mode comparison budgets this time per execution mode. On CPU it uses the Engine's FP32 eager reference when
+available, with the same workload and agreement checks. The full-context truncation test uses this time as the
+Engine's request timeout when supported. On CPU it runs BF16 weights in FP32 where supported, keeping the model's
+original context limit and the same truncation and History assertions.
 On Apple Silicon, `Remek/basal-2.0-mini-MLX-8bit` and `Remek/basal-2.0-mini` cover the common text fixtures.
 For the recording test, install the Engine media extra and make an audio-capable model available in the same cache.
 
