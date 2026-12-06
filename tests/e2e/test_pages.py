@@ -3041,7 +3041,7 @@ def test_inflight_attached_evidence_keeps_safety_facts(browser, isolated_ui, tmp
         context.close()
 
 
-def test_comparison_server_keyboard_attach_and_detach(page, child, tmp_path):
+def test_comparison_server_keyboard_attach_and_detach(page, child, tmp_path, ui, request):
     child.models = [{"id": "comparison-fixture"}]
     manager_tab(page, "library")
     page.locator("#decisionServerName").fill("Local fixture")
@@ -3055,7 +3055,13 @@ def test_comparison_server_keyboard_attach_and_detach(page, child, tmp_path):
     page.locator("#decisionServerUrl").fill(child.url)
     sync_api.expect(page.locator("#decisionServerConsentField")).to_be_hidden()
     page.locator("#addDecisionServer").focus()
-    page.keyboard.press("Enter")
+    with page.expect_response(
+        lambda r: r.request.method == "POST" and r.url.endswith("/api/decision-servers")
+    ) as attached:
+        page.keyboard.press("Enter")
+    assert attached.value.ok, attached.value.text()
+    server_id = next(s["id"] for s in attached.value.json()["servers"] if s["url"] == child.url)
+    request.addfinalizer(lambda: ui.call("DELETE", f"/api/decision-servers/{server_id}", expect=(200, 404)))
     row = page.locator("#decisionServerList .disk-row").filter(has_text="Local fixture")
     sync_api.expect(row).to_contain_text("comparison-fixture", timeout=10_000)
     badge = row.locator("details summary")
@@ -3130,10 +3136,11 @@ def test_comparison_server_keyboard_attach_and_detach(page, child, tmp_path):
         page.locator("#runBatch").click()
         assert child.post_started.wait(30)
         manager_tab(page, "library")
-        job = page.locator("#inferenceNow .inference-row").filter(has_text="Batch")
+        job = page.locator("#inferenceNow .inference-row").filter(has=page.get_by_text("Batch", exact=True))
         sync_api.expect(job.locator(".chip")).to_have_text("Comparison", timeout=10000)
     finally:
         child.gate.set()
+    ui.wait_job("batch")
     manager_tab(page, "library")
     button = row.get_by_role("button", name="Detach")
     button.focus()

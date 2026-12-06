@@ -11,6 +11,7 @@ This release adds model orchestration, scheduled inference, and new ways to buil
 - Include the API route modules in the wheel and source distribution so installed copies can start.
 - Wait for the current Decision or Batch result in browser qualification, and drain timed-out jobs before later tests use the shared app.
 - Run the full-context truncation check in FP32 on CPU with BF16 weights, keeping the same context and History checks.
+- Use the FP32 eager reference for CPU mode comparisons, and isolate Comparison fixtures from later browser checks.
 
 ## Interface
 
