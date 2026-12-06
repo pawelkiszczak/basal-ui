@@ -152,10 +152,10 @@ def test_all_views_fit_responsive_widths_and_question_controls_stay_named(page, 
     page.screenshot(path=str(tmp_path / "basal-390-playground.png"), full_page=True, animations="disabled")
 
 
-def test_form_control_borders_across_themes(page):
+def test_form_control_borders_across_themes(page, text_model):
     page.evaluate("""() => setRequest({state:'Example', questions:{choice:{type:'choice',
       instructions:'Example', criteria:{one:'First', two:'Second'}}}})""")
-    page.evaluate("() => openLoadOptions(statusCache.models[0].id)")
+    page.evaluate("id => openLoadOptions(id)", text_model["id"])
     audit = """() => {
       const selector = 'input:not([type]),input[type=text],input[type=number],input[type=search],input[type=url],select,textarea';
       const canvas = document.createElement('canvas'), ctx = canvas.getContext('2d');
