@@ -36,7 +36,7 @@ def test_a_deterministic_model_answers_alone_and_under_load_alike(ui, text_model
 def test_two_engine_modes_agree_and_their_memory_is_released(ui, bf16_model, hardware):
     model_id = bf16_model["id"]
     default = next(m["mode"] for m in ui.get("/api/models/options", params={"id": model_id})["modes"] if m["default"])
-    available = ui.get("/api/modes")["modes"]
+    available = ui.get("/api/modes", params={"id": model_id})["modes"]
     others = [m for m in available if m not in EXTERNAL and m not in ("eager-fp32", default)]
     if not others:
         pytest.skip(f"{model_id}: no in-process mode besides {default} here")
