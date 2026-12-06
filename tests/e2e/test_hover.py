@@ -75,11 +75,13 @@ def test_mounted_hover_and_touch(ui, tmp_path):
                 page.locator('.side-nav button[data-view="dashboard"]').click()
                 sync_api.expect(page.locator("#dashboard")).to_be_visible()
                 nav = page.locator('.side-nav button[data-view="playground"]')
+                # The route changes before the previous tab's background transition settles.
+                sync_api.expect(nav).to_have_css("background-color", "rgba(0, 0, 0, 0)")
                 check_pointer(page, nav, touch, tmp_path / f"nav-{touch}.png")
                 nav.tap() if touch else nav.click()
                 assert "active" in (nav.get_attribute("class") or "")
                 page.mouse.move(0, 0)
-                assert appearance(nav)[0] != "rgba(0, 0, 0, 0)"
+                sync_api.expect(nav).not_to_have_css("background-color", "rgba(0, 0, 0, 0)")
                 nav.screenshot(path=str(tmp_path / f"selected-{touch}.png"))
                 assert page.locator("#playground").is_visible()
 
