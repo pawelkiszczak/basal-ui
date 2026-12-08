@@ -80,9 +80,17 @@ This release adds model orchestration, scheduled inference, and new ways to buil
 
 ## Engine, calibration, and operations
 
-- Support Engine `>=2.4.1,<2.9` with a source pin of **2.8.0**. Capabilities are probed at runtime. Release CI covers
-  Engine 2.4.1, 2.5.0, 2.5.1, 2.6.0, and 2.8.0 on Ubuntu and macOS. Other Engine versions admitted by
+- Support Engine `>=2.4.1,<3.1` with a source pin of **3.0.3**. Capabilities are probed at runtime. Release CI covers
+  Engine 2.4.1, 2.5.0, 2.5.1, 2.6.0, 2.8.0 and 3.0.3 on Ubuntu and macOS. Other Engine versions admitted by
   the range are outside this matrix.
+- Engine 3.x is published as `basal-engine` (2.x as `basal`): both are found, two Engine packages installed together
+  are refused with the command that repairs it, and Engine add-ons install from either package.
+- Serve the two-way models of Engine 3.0 as trained: `basal-3.0` and `basal-omni-2.0` load with the MLX Metal
+  forward or `--llama-graph on` by default, modes that would read them one way say so, and a load option set to
+  such a reading is refused with that reason. Their calibration panel reads the calibration file of the engine that
+  reads them (`CALIBRATION.mlx.metal.json`, `CALIBRATION.llamagraph.json`). `basal-omni-2.0-nano` joins the catalog.
+- Follow Engine 3.0's `--stall-s` (`auto`, `off` or seconds), `--mlx-forward metal` and the LlamaGraph engine
+  (`--llama-graph`) where the installed Engine declares them.
 - Hardware and model profiles without release validation include CUDA fast-exit, vLLM Thinking, and Pico BF16.
 - CUDA qualification fixes (NVIDIA DGX Spark, [#2](https://github.com/pawelkiszczak/basal-ui/issues/2)): offer
   `--mode fast-exit` only for checkpoints that ship `exit_heads/heads.pt`; accept a group-writable models directory

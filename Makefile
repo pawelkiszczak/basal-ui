@@ -31,10 +31,11 @@ install:
 
 engine:
 	@test -n "$$REF" || { echo 'engine requires REF=<release tag | fork branch | sha>' >&2; exit 1; }
+	@"$$UV" pip uninstall basal basal-engine basal-sdk
 	@if printf '%s' "$$REF" | grep -qE '^v[0-9]'; then \
-	  "$$UV" pip install --reinstall-package basal "basal @ https://github.com/rkinas/basal/archive/refs/tags/$$REF.tar.gz"; \
+	  "$$UV" pip install "https://github.com/rkinas/basal/archive/refs/tags/$$REF.tar.gz"; \
 	else \
-	  "$$UV" pip install --reinstall-package basal "basal @ git+https://github.com/pawelkiszczak/basal@$$REF"; \
+	  "$$UV" pip install "git+https://github.com/pawelkiszczak/basal@$$REF"; \
 	fi
 
 engine-pin:

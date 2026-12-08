@@ -84,7 +84,7 @@ def prepare(context, variant, media, options):
         raise ValueError("attached models need engine 2.5")
     current = context.hardware_fn()
     assessment = catalog.assess(variant, current)
-    merged = load_options.validate(options, assessment.mode, media)
+    merged = load_options.validate(options, assessment.mode, media, variant)
     local = catalog.is_downloaded(variant, context.settings.models_dir(), revision=merged.get("revision"))
     context.finetune_manager.check_adapter(variant.id, local, merged.get("adapter"))
     check_attached_calibration(context, variant, context.settings.calibration_selection().get(variant.id), merged)
@@ -242,12 +242,12 @@ def resolve_shipped_calibration(context, variant, local_dir, assessment, active,
 
     from .. import calibration
 
-    options = load_options.validate(options, assessment.mode)
+    options = load_options.validate(options, assessment.mode, variant=variant)  # as basal-serve loads it
     mode = mode if active else options.get("mode") or assessment.mode or "eager"
     quant = options.get("quant") or MODES[mode][1]
     preset, adapter_dir = options.get("vllm_preset"), options.get("adapter")
     layout = options.get("layout") or model_layout(local_dir)
-    path = calibration.shipped_file(local_dir, mode, preset, quant, layout, adapter_dir)
+    path = calibration.shipped_file(local_dir, mode, preset, quant, layout, adapter_dir, options)
     calibration_context = {
         "revision": options.get("revision") or variant.base_revision or "default",
         "mode": mode,

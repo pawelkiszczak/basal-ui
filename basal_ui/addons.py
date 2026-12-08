@@ -15,6 +15,7 @@ from urllib.parse import urlsplit, urlunsplit
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
 
+from . import engine
 from .jobs import Cancelled
 from .processes import child_environment, start_cancellable_process
 
@@ -33,17 +34,22 @@ ADDON_MESSAGES = {
 def _engine_info():
     """Read installed Engine metadata without importing the unrelated PyPI basal package."""
     try:
-        dist = importlib.metadata.distribution("basal")
-        direct = json.loads(dist.read_text("direct_url.json") or "{}")
+        dist = engine.distribution()
+    except ValueError as exc:  # two Engine packages: they share the basal/ files
+        raise RuntimeError(str(exc)) from exc
+    if dist is None:
+        raise RuntimeError("Cannot identify the installed rkinas/basal Engine source safely")
+    try:
+        direct = json.loads(dist.read_text("direct_url.json") or "null")  # None: installed from a package index
         metadata = dist.metadata
-    except (importlib.metadata.PackageNotFoundError, ValueError, TypeError) as exc:
+    except (ValueError, TypeError) as exc:
         raise RuntimeError("Cannot identify the installed rkinas/basal Engine source safely") from exc
-    if not isinstance(direct, dict):
+    if direct is not None and not isinstance(direct, dict):
         raise RuntimeError("Engine direct_url.json is not a valid provenance object")
     files = {str(path) for path in dist.files or ()}
     if not any(path == "basal/server.py" or path.startswith("basal/server/") for path in files):
         raise RuntimeError("The installed basal distribution does not contain the Engine server")
-    source = _recorded_source(direct)
+    source = _recorded_source(direct) if direct else f"{metadata['Name']}=={dist.version} (package index)"
     extras = {value.lower() for value in metadata.get_all("Provides-Extra", [])}
     return dist.version, source, extras
 
@@ -85,7 +91,12 @@ def _engine_requirements(extra):
     if extra not in ADDONS:
         raise ValueError("unsupported Engine extra")
     try:
-        distribution = importlib.metadata.distribution("basal")
+        distribution = engine.distribution()
+    except ValueError as exc:  # two Engine packages
+        raise RuntimeError(str(exc)) from exc
+    if distribution is None:  # a source checkout
+        raise RuntimeError("Cannot read installed Engine requirements safely")
+    try:
         extras = {value.lower() for value in distribution.metadata.get_all("Provides-Extra", [])}
         if extra not in extras:
             raise RuntimeError(f"The installed Engine does not declare the {extra} extra")
@@ -105,7 +116,7 @@ def _engine_requirements(extra):
                 raise RuntimeError("Installed Engine metadata has an unsupported requirement marker") from exc
             if not selected:
                 continue
-            if requirement.url or canonicalize_name(requirement.name) == "basal":
+            if requirement.url or canonicalize_name(requirement.name) in engine.ENGINE_DISTRIBUTIONS:
                 raise RuntimeError(f"Unsafe direct Engine requirement: {requirement.name}")
             extras_suffix = f"[{','.join(sorted(requirement.extras))}]" if requirement.extras else ""
             requirements.append(f"{requirement.name}{extras_suffix}{requirement.specifier}")
@@ -154,9 +165,16 @@ import importlib, importlib.metadata as metadata, json, sys
 from packaging.requirements import Requirement
 
 extra, modules = sys.argv[1], json.loads(sys.argv[2])
-distribution = metadata.distribution("basal")
 missing, import_errors = [], []
-for raw in distribution.requires or []:
+try:
+    from basal_ui.engine import distribution
+
+    installed = distribution()
+except ValueError as error:  # two Engine packages: they share the basal/ files
+    installed, missing = None, [str(error)]
+if installed is None and not missing:
+    missing = ["Engine distribution is missing"]
+for raw in installed.requires if installed else []:
     requirement = Requirement(raw)
     if requirement.marker is not None and not requirement.marker.evaluate({"extra": extra}):
         continue

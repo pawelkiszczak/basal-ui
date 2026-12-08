@@ -564,7 +564,7 @@ def create_router(context: AppContext):
         assessment = catalog.assess(variant, current)
         saved = settings_mod.load_options(variant.id)
         try:
-            merged = load_options.validate(saved, assessment.mode)
+            merged = load_options.validate(saved, assessment.mode, variant=variant)
             local_revision = merged.get("revision")
         except ValueError:  # Keep saved values visible so the user can explicitly reset them.
             merged = {**load_options.DEFAULTS, **saved}

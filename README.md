@@ -6,7 +6,7 @@ run, load it, ask typed questions with calibrated confidence, and serve it to yo
 [![Release CI](https://github.com/pawelkiszczak/basal-ui/actions/workflows/release-ci.yml/badge.svg?branch=stage)](https://github.com/pawelkiszczak/basal-ui/actions/workflows/release-ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/basal-ui)](https://pypi.org/project/basal-ui/)
 [![Python](https://img.shields.io/badge/python-3.10%E2%80%933.13-blue)](https://pypi.org/project/basal-ui/)
-[![Engine](https://img.shields.io/badge/engine-basal%20%3E%3D2.4.1%2C%3C2.9-6b5b95)](https://github.com/rkinas/basal)
+[![Engine](https://img.shields.io/badge/engine-basal%20%3E%3D2.4.1%2C%3C3.1-6b5b95)](https://github.com/rkinas/basal)
 [![License](https://img.shields.io/github/license/pawelkiszczak/basal-ui)](LICENSE)
 
 ![basal-ui tour: load basal-2.0-mini in Model manager, then ask it a question in the Playground](https://raw.githubusercontent.com/pawelkiszczak/basal-ui/main/docs/images/tour.gif)
@@ -57,7 +57,7 @@ machine can run, downloads the one you choose and starts a private `basal-serve`
 
 ### Release candidate from source
 
-The release candidate builds **0.2.0** with Engine **2.8.0**. See [What's new in 0.2.0](docs/WHATS_NEW.md#020).
+The release candidate builds **0.2.0** with Engine **3.0.3**. See [What's new in 0.2.0](docs/WHATS_NEW.md#020).
 Install the candidate from `stage` with [uv](https://docs.astral.sh/uv/) and `make`:
 
 ```bash
@@ -70,7 +70,7 @@ make run                    # then open http://127.0.0.1:7860
 Engine extras are optional. For MLX on Apple Silicon, install the extra after `make install`:
 
 ```bash
-uv pip install "basal[mlx] @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.0.tar.gz"
+uv pip install "basal-engine[mlx] @ https://github.com/rkinas/basal/archive/refs/tags/v3.0.3.tar.gz"
 ```
 
 ### PyPI package
@@ -98,8 +98,10 @@ basal-ui checks for the Engine at startup and refuses to start without it, print
 
 ## Supported engine range
 
-basal-ui runs on upstream engine releases `>=2.4.1,<2.9` (see `basal_ui/engine.py`). An engine outside that range is
-refused with the install command of a supported release.
+basal-ui runs on upstream engine releases `>=2.4.1,<3.1` (see `basal_ui/engine.py`). Engine 3.x is published as
+`basal-engine` (`uv pip install "basal-engine[mlx]==3.0.3"`, or its tag archive as above); 2.x releases install as
+`basal` from their tag archives. Never install both packages: they share the `basal/` files, and basal-ui refuses to
+start until one is removed. An engine outside that range is refused with the install command of a supported release.
 
 ## Experimental engine
 
@@ -107,7 +109,8 @@ To try an engine change that has not shipped in a supported release (for example
 [pawelkiszczak/basal](https://github.com/pawelkiszczak/basal)):
 
 ```bash
-uv pip install "basal @ git+https://github.com/pawelkiszczak/basal@<topic-branch>"
+uv pip uninstall basal basal-engine   # the 2.x and 3.x packages share the basal/ files
+uv pip install "git+https://github.com/pawelkiszczak/basal@<topic-branch>"
 BASAL_UI_ENGINE_UNCHECKED=1 basal-ui
 ```
 

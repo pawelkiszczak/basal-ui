@@ -95,9 +95,8 @@ def test_remembered_options_are_used_by_a_plain_load(ui, text_model):
         ui.unload(model_id)
         ui.post("/api/load", {"id": model_id})  # no options: the remembered ones
         m = ui.wait_model(model_id)
-        assert (
-            m["state"] == "ready" and m["options"] == {"max_batch": 16} and m["command"][-2:] == ["--max-batch", "16"]
-        )
+        assert m["state"] == "ready" and m["options"]["max_batch"] == 16
+        assert m["command"][m["command"].index("--max-batch") + 1] == "16"
     finally:
         ui.put("/api/models/options", {"id": model_id, "options": {}})
     assert options_of(ui, model_id)["saved"] is False

@@ -104,6 +104,7 @@ def test_parse_repo_contract_names():
     assert parse_repo("Remek/basal-omni-pico-GGUF") == ("basal-omni", "pico", "GGUF")
     assert parse_repo("Remek/basal-pico") is None
     assert parse_repo("Remek/basal-omni-1.0-pico") is None
+    assert parse_repo("Remek/basal-omni-2.0-nano-MLX") == ("basal-omni-2.0", "nano", "MLX")
 
 
 def test_quantisation_reads_the_repo_markers():
@@ -343,6 +344,31 @@ def test_serving_mode_per_family_and_port():
     assert not older_fp8.runnable and "basal[vllm]" in older_fp8.reason
     assert assess(variant("Remek/basal-1.5-4.5B-FP8", "FP8"), hw(engines=frozenset({"cuda", "vllm"}))).mode == "vllm"
     assert "--device" not in serve_args(variant("Remek/basal-omni-1.0-max", "bf16"), Path("/m"), "eager")
+
+
+def test_two_way_models_are_served_as_trained(monkeypatch):
+    """basal.json "two_way" (Engine 3.0): a Llama model is read by the MLX Metal forward or LlamaGraph, a Gemma 4
+    model by the Engine's own forward; GGUF files and the one-way MLX port of basal-omni-2.0 are one-way checkpoints."""
+    apple = hw("apple", "M4 Max", None, frozenset({"mlx", "mps"}), 64 * 1024**3)
+    llama = _variants("Remek/basal-3.0-mini-MLX-8bit", {"model.safetensors": 1})[0]
+    gemma = _variants("Remek/basal-omni-2.0-nano", {"model.safetensors": 1})[0]
+    assert llama.two_way and gemma.two_way and gemma.tier == "nano"
+    assert not _variants("Remek/basal-omni-2.0-nano-MLX", {"model.safetensors": 1})[0].two_way
+    assert not _variants("Remek/basal-3.0-mini-GGUF", {"m.gguf": 1})[0].two_way
+    monkeypatch.setattr(catalog, "feature", lambda name: True)
+    assert (assess(llama, apple).mode, assess(gemma, apple).mode) == ("mlx", "eager")
+    bf16 = _variants("Remek/basal-3.0-mini", {"model.safetensors": 1})[0]  # the MLX port runs on Apple Silicon only
+    assert (assess(bf16, hw()).mode, assess(gemma, hw()).mode) == ("fast", "eager")
+    assert assess(_variants("Remek/basal-3.0-mini-FP8", {"model.safetensors": 1})[0], hw()).mode == "fp8"
+    for machine, code in (
+        (hw("cpu", "CPU", None, frozenset()), "two_way_hardware"),
+        (hw("apple", "M4", None, frozenset({"mps"})), "two_way_mlx"),
+    ):
+        found = assess(llama, machine)
+        assert not found.runnable and catalog.message_fields(found.reason, "")[0] == code
+    monkeypatch.setattr(catalog, "feature", lambda name: False)  # an Engine that does not read two ways
+    found = assess(llama, apple)
+    assert not found.runnable and catalog.message_fields(found.reason, "")[0] == "two_way_engine"
 
 
 def test_eager_cpu_device_flag_is_only_set_for_cpu_platform():

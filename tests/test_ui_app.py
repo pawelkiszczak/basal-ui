@@ -3376,11 +3376,19 @@ def test_attached_certification_requires_active_matching_thresholds(tmp_path, mo
             "created": 1,
         }
     )
+    from basal import server
+
     cal = tmp_path / "fitted.json"
     cal.write_text(
         json.dumps(
             {
-                "fitted_on": {"model": str(out), "orders": 2},
+                # 2.8+: basal-calibrate binds a file fitted on a local checkpoint to the content of its files
+                # (3.0.3 refuses one without the binding)
+                "fitted_on": {
+                    "model": str(out),
+                    "orders": 2,
+                    **({"model_content": server.model_content_id(out)} if hasattr(server, "model_content_id") else {}),
+                },
                 "temperature_per_prim": {"choice": 0.25},
                 "thresholds": {"0.05": {"per_type": {"choice": {"confidence": 0.8}}}},
             }
