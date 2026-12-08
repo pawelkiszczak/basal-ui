@@ -2,11 +2,8 @@
 its progress in /api/status and its output in the Logs view (source job:<kind>)."""
 
 import json
-import os
 import re
 import shlex
-import signal
-import subprocess
 import sys
 import threading
 import time
@@ -15,6 +12,8 @@ from collections import deque
 from pathlib import Path
 
 import httpx
+
+from .processes import child_environment, start_cancellable_process
 
 
 class LogBuffer:
@@ -63,6 +62,7 @@ PHASE_TEMPLATES = {
     "phase_done_warnings": "done_with_warnings",
     "phase_cancelled": "cancelled",
     "phase_error": "error",
+    "phase_stopped_resumable": "stopped_resumable",
 }
 
 
@@ -78,78 +78,22 @@ def phase_fields(phase):
     return None, None
 
 
-def terminate(proc):
-    """Stop a child process and everything it started (its own process group / session), then reap it."""
-    if not proc:
-        return
-
-    def signal_group(kill):
-        try:
-            if os.name == "posix":
-                os.killpg(proc.pid, signal.SIGKILL if kill else signal.SIGTERM)
-            else:
-                proc.kill() if kill else proc.terminate()
-        except ProcessLookupError:
-            pass
-
-    signal_group(kill=False)
-    try:
-        proc.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        signal_group(kill=True)
-        proc.wait()
-        return
-    if os.name == "posix":  # the leader is reaped; a member that ignored SIGTERM keeps the group alive
-        deadline = time.monotonic() + 5
-        while _group_alive(proc.pid):
-            if time.monotonic() >= deadline:
-                signal_group(kill=True)
-                break
-            time.sleep(0.1)
-
-
-def _group_alive(pgid) -> bool:
-    """Whether any process of the group is left (signal 0 only probes)."""
-    try:
-        os.killpg(pgid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:  # a member exists but cannot be signalled by this user
-        pass
-    return True
-
-
-def run_tool(job, module, argv, out_path=None, on_json=None):
+def run_tool(job, module, argv, out_path=None, on_json=None, env=None):
     """`python -m basal.<module> argv` (an engine tool: basal-loadtest, basal-bench, basal-run) for a job: its output
     lines go to the job's log (each JSON object line also to on_json), a cancel stops it and everything it started.
     -> the JSON it wrote to out_path, else the last JSON line it printed (None without one); RuntimeError with its last
     output line when it fails."""
     command = [sys.executable, "-m", f"basal.{module}", *map(str, argv)]
     job.log.append(f"$ {shlex.join(command)}")
-    options = (
-        {"start_new_session": True}
-        if os.name == "posix"
-        else {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
-    )
-    proc = subprocess.Popen(
+    job.check()
+    process = start_cancellable_process(
         command,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        bufsize=1,
-        **options,
+        env=child_environment(env, inherit=env is None),
+        cancel=job.cancel,
+        interval=0.2,
+        watcher_name=f"basal-ui-{module}-cancel",
     )
-    finished = threading.Event()
-
-    def stop_on_cancel():
-        while not finished.wait(0.2):
-            if job.cancel.is_set():
-                terminate(proc)
-                return
-
-    threading.Thread(target=stop_on_cancel, name=f"basal-ui-{module}-cancel", daemon=True).start()
+    proc = process.proc
     last_json = None
     try:
         for line in proc.stdout:
@@ -163,8 +107,14 @@ def run_tool(job, module, argv, out_path=None, on_json=None):
                 if on_json is not None:
                     on_json(last_json)
         proc.wait()
-    finally:
-        finished.set()
+    except BaseException as error:
+        try:
+            process.finish(close_before_reap=False)
+        except BaseException as cleanup_error:
+            raise error from cleanup_error
+        raise
+    else:
+        process.finish(close_before_reap=False)
     if job.cancel.is_set():
         raise Cancelled()
     if proc.returncode:
@@ -172,6 +122,14 @@ def run_tool(job, module, argv, out_path=None, on_json=None):
     if out_path is not None:
         return json.loads(Path(out_path).read_text(encoding="utf-8"))
     return last_json
+
+
+class Resumable(Exception):
+    """A Batch stopped with partial output available."""
+
+    def __init__(self, message, request):
+        super().__init__(message)
+        self.request = request
 
 
 class Cancelled(Exception):
@@ -185,9 +143,12 @@ class Job:
         self.kind, self.model, self.label, self.log = kind, model, label, log
         self.phase, self.done, self.total, self.error = "starting", 0, 0, None
         self.running, self.started, self.result = True, time.time(), None
+        self.finished = None
         self.cancel = threading.Event()
+        self.cancel_reason = None
         self.lock = threading.Lock()
         self.thread = None
+        self.thread_started = threading.Event()
 
     def progress(self, phase, done=0, total=0):
         with self.lock:
@@ -197,9 +158,16 @@ class Job:
         if self.cancel.is_set():
             raise Cancelled()
 
+    def request_cancel(self, reason="user"):
+        with self.lock:
+            if self.running and not self.cancel.is_set():
+                self.cancel_reason = reason
+                self.cancel.set()
+
     def finish(self, phase, result=None, error=None):
         with self.lock:
             self.phase, self.result, self.error, self.running = phase, result, error, False
+            self.finished = time.time()
 
     def state(self) -> dict:
         with self.lock:
@@ -216,6 +184,7 @@ class Job:
                 "error": self.error,
                 "running": self.running,
                 "started": self.started,
+                "finished": self.finished,
                 "result": self.result,
             }
 
@@ -223,12 +192,13 @@ class Job:
 class Jobs:
     """The last job of each kind; `logs` is the fleet's log buffers (a job's output goes to logs["job:<kind>"])."""
 
-    def __init__(self, logs: dict, event=None, start_lock=None, start_guard=None):
+    def __init__(self, logs: dict, event=None, start_lock=None, start_guard=None, model_guard=None):
         self.logs = logs
         self.event = event or (lambda level, message: None)
         self.lock = threading.Lock()
         self.jobs: dict[str, Job] = {}
         self.start_lock, self.start_guard = start_lock, start_guard
+        self.model_guard = model_guard
 
     def start(self, kind, model, label, target, *args) -> dict:
         """Run target(job, *args) in a daemon thread; its return value is the job's result. RuntimeError when a job of
@@ -241,15 +211,11 @@ class Jobs:
     def _start(self, kind, model, label, target, *args) -> dict:
         if self.start_guard is not None:
             self.start_guard(kind, target)
-        with self.lock:
-            current = self.jobs.get(kind)
-            if current is not None and current.running:
-                raise RuntimeError(f"a {kind} job is already running")
-            log = LogBuffer()
-            self.logs[f"job:{kind}"] = log
-            job = self.jobs[kind] = Job(kind, model, label, log)
+        if self.model_guard is not None:
+            self.model_guard(kind, model)
 
         def run():
+            job.thread_started.set()
             try:
                 result = target(job, *args)
                 job.finish(
@@ -257,11 +223,13 @@ class Jobs:
                     result=result,
                 )
                 self.event("info", f"{kind} finished: {label}")
+            except Resumable as exc:
+                job.finish("stopped_resumable", result=exc.request, error=str(exc))
+                self.event("error", f"{kind} stopped with partial output: {label}: {exc}")
             except Cancelled:
                 job.finish("cancelled")
                 self.event("info", f"{kind} cancelled: {label}")
-            except (Exception, SystemExit) as exc:  # noqa: BLE001 — shown in the UI and the job's log (basal's
-                # engines and CLIs refuse with SystemExit)
+            except (Exception, SystemExit) as exc:  # noqa: BLE001 — engines and CLIs may refuse with SystemExit
                 message = str(exc)
                 if isinstance(exc, httpx.HTTPStatusError):
                     response = exc.response
@@ -272,8 +240,16 @@ class Jobs:
                 job.finish("error", error=message)
                 self.event("error", f"{kind} failed: {label}: {exc}")
 
+        with self.lock:
+            current = self.jobs.get(kind)
+            if current is not None and current.running:
+                raise RuntimeError(f"a {kind} job is already running")
+            log = LogBuffer()
+            self.logs[f"job:{kind}"] = log
+            job = self.jobs[kind] = Job(kind, model, label, log)
+            job.thread = threading.Thread(target=run, name=f"basal-ui-{kind}", daemon=True)
+
         self.event("info", f"{kind} started: {label}")
-        job.thread = threading.Thread(target=run, name=f"basal-ui-{kind}", daemon=True)
         job.thread.start()
         return job.state()
 
@@ -285,14 +261,14 @@ class Jobs:
         job = self.get(kind)
         if job is None:
             return None
-        job.cancel.set()
+        job.request_cancel()
         return job.state()
 
     def cancel_all(self):
         with self.lock:
             jobs = list(self.jobs.values())
         for job in jobs:
-            job.cancel.set()
+            job.request_cancel("shutdown")
 
     def join(self, timeout: float) -> list[str]:
         """Wait up to timeout seconds for running jobs; -> the kinds still running."""
@@ -301,7 +277,8 @@ class Jobs:
             jobs = list(self.jobs.values())
         left = []
         for job in jobs:
-            if job.thread is None:
+            if not job.thread_started.wait(max(0.0, deadline - time.monotonic())):
+                left.append(job.kind)
                 continue
             job.thread.join(max(0.0, deadline - time.monotonic()))
             if job.thread.is_alive():

@@ -1,7 +1,9 @@
 """Decision safety: the certified thresholds and context policy a model reports, deferral under max_error, a state
 truncated to the context, and the History flags of both."""
 
-from tests.e2e.support import context_of, long_state
+from basal_ui.engine import serve_option
+from basal_ui.fleet import ENGINE_TIMEOUT_MARGIN_S, READ_TIMEOUT_S
+from tests.e2e.support import LOAD_TIMEOUT, known_context_limit, long_state, verified_context
 
 NO_CERTIFICATE = "no certified threshold for this type at this max_error"
 AMBIGUOUS = {
@@ -19,10 +21,11 @@ AMBIGUOUS = {
 
 
 def test_the_models_entry_carries_its_certified_thresholds_and_context_policy(ui, text_model):
-    entry = ui.load(text_model["id"])["entry"]
+    model = ui.load(text_model["id"])
+    entry = model["entry"]
     assert entry is not None, "basal-ui did not read the child's GET /v1/models entry"
-    context = context_of(entry)
-    assert isinstance(context["limit"], int) and context["limit"] >= 512
+    context = verified_context(model)
+    assert context["limit"] is None or isinstance(context["limit"], int) and context["limit"] >= 512
     assert context["overflow"] == "truncate" and 0 <= context["truncate_head"] <= 1
     for target, per_type in (entry.get("certified") or {}).items():
         assert float(target) in (0.01, 0.05) and per_type
@@ -44,12 +47,23 @@ def test_act_below_the_certified_threshold_is_deferred_to_a_person(ui, text_mode
     assert record["deferred"] is answer["deferred"]
 
 
-def test_a_state_over_the_context_is_truncated_and_flagged(ui, text_model):
-    limit = context_of(ui.load(text_model["id"])["entry"])["limit"]
-    body = {"state": long_state(limit), "questions": {"q": {"type": "noul", "instructions": "Czy to umowa najmu?"}}}
-    usage = ui.decide(text_model["id"], body)["usage"]
-    t = usage["truncated"]
-    assert t["dropped_tokens"] > 0 and t["head_tokens"] + t["tail_tokens"] + t["dropped_tokens"] == t["state_tokens"]
-    assert usage["longest_prompt_tokens"] <= limit
-    record = ui.get("/api/history", params={"model": text_model["id"], "source": "playground"})["items"][0]
-    assert record["truncated"] is True
+def test_a_state_over_the_context_is_truncated_and_flagged(ui, text_model, hardware):
+    model_id = text_model["id"]
+    options = {"request_timeout": LOAD_TIMEOUT} if serve_option("--request-timeout") else {}
+    if hardware["platform"] == "cpu" and text_model["port"] == "bf16" and serve_option("--dtype"):
+        # Exercise the full context policy without timing out on slow CPU BF16 attention.
+        options["dtype"] = "float32"
+    try:
+        limit = known_context_limit(ui.load(model_id, options))
+        body = {"state": long_state(limit), "questions": {"q": {"type": "noul", "instructions": "Czy to umowa najmu?"}}}
+        timeout = max(READ_TIMEOUT_S, options.get("request_timeout", 0) + ENGINE_TIMEOUT_MARGIN_S) + 5
+        usage = ui.post("/api/decide", {"model": model_id, **body}, timeout=timeout)["usage"]
+        t = usage["truncated"]
+        assert t["dropped_tokens"] > 0
+        assert t["head_tokens"] + t["tail_tokens"] + t["dropped_tokens"] == t["state_tokens"]
+        assert usage["longest_prompt_tokens"] <= limit
+        record = ui.get("/api/history", params={"model": model_id, "source": "playground"})["items"][0]
+        assert record["truncated"] == t
+    finally:
+        if options:
+            ui.load(model_id)

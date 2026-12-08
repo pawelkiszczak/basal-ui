@@ -4,23 +4,23 @@ import hashlib
 import importlib.metadata
 import importlib.util
 import json
-import os
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
-import threading
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
 
-from .jobs import Cancelled, terminate
+from . import engine
+from .jobs import Cancelled
+from .processes import child_environment, start_cancellable_process
 
-ADDONS = {"media": "Media (image and audio)", "gguf": "GGUF (llama.cpp)"}
-ADDON_MODULES = {"media": ("PIL", "scipy", "torchvision"), "gguf": ("llama_cpp",)}
+ADDONS = {"media": "Media (image and audio)", "gguf": "GGUF (llama.cpp)", "finetune": "Fine-tuning (LoRA)"}
+ADDON_MODULES = {"media": ("PIL", "scipy", "torchvision"), "gguf": ("llama_cpp",), "finetune": ("peft",)}
 ADDON_JOB = "engine-addon"
 ADDON_MESSAGES = {
     "addon_missing_extra": "The installed Engine does not declare the {extra} extra",
@@ -34,17 +34,22 @@ ADDON_MESSAGES = {
 def _engine_info():
     """Read installed Engine metadata without importing the unrelated PyPI basal package."""
     try:
-        dist = importlib.metadata.distribution("basal")
-        direct = json.loads(dist.read_text("direct_url.json") or "{}")
+        dist = engine.distribution()
+    except ValueError as exc:  # two Engine packages: they share the basal/ files
+        raise RuntimeError(str(exc)) from exc
+    if dist is None:
+        raise RuntimeError("Cannot identify the installed rkinas/basal Engine source safely")
+    try:
+        direct = json.loads(dist.read_text("direct_url.json") or "null")  # None: installed from a package index
         metadata = dist.metadata
-    except (importlib.metadata.PackageNotFoundError, ValueError, TypeError) as exc:
+    except (ValueError, TypeError) as exc:
         raise RuntimeError("Cannot identify the installed rkinas/basal Engine source safely") from exc
-    if not isinstance(direct, dict):
+    if direct is not None and not isinstance(direct, dict):
         raise RuntimeError("Engine direct_url.json is not a valid provenance object")
     files = {str(path) for path in dist.files or ()}
     if not any(path == "basal/server.py" or path.startswith("basal/server/") for path in files):
         raise RuntimeError("The installed basal distribution does not contain the Engine server")
-    source = _recorded_source(direct)
+    source = _recorded_source(direct) if direct else f"{metadata['Name']}=={dist.version} (package index)"
     extras = {value.lower() for value in metadata.get_all("Provides-Extra", [])}
     return dist.version, source, extras
 
@@ -86,7 +91,12 @@ def _engine_requirements(extra):
     if extra not in ADDONS:
         raise ValueError("unsupported Engine extra")
     try:
-        distribution = importlib.metadata.distribution("basal")
+        distribution = engine.distribution()
+    except ValueError as exc:  # two Engine packages
+        raise RuntimeError(str(exc)) from exc
+    if distribution is None:  # a source checkout
+        raise RuntimeError("Cannot read installed Engine requirements safely")
+    try:
         extras = {value.lower() for value in distribution.metadata.get_all("Provides-Extra", [])}
         if extra not in extras:
             raise RuntimeError(f"The installed Engine does not declare the {extra} extra")
@@ -106,7 +116,7 @@ def _engine_requirements(extra):
                 raise RuntimeError("Installed Engine metadata has an unsupported requirement marker") from exc
             if not selected:
                 continue
-            if requirement.url or canonicalize_name(requirement.name) == "basal":
+            if requirement.url or canonicalize_name(requirement.name) in engine.ENGINE_DISTRIBUTIONS:
                 raise RuntimeError(f"Unsafe direct Engine requirement: {requirement.name}")
             extras_suffix = f"[{','.join(sorted(requirement.extras))}]" if requirement.extras else ""
             requirements.append(f"{requirement.name}{extras_suffix}{requirement.specifier}")
@@ -155,9 +165,16 @@ import importlib, importlib.metadata as metadata, json, sys
 from packaging.requirements import Requirement
 
 extra, modules = sys.argv[1], json.loads(sys.argv[2])
-distribution = metadata.distribution("basal")
 missing, import_errors = [], []
-for raw in distribution.requires or []:
+try:
+    from basal_ui.engine import distribution
+
+    installed = distribution()
+except ValueError as error:  # two Engine packages: they share the basal/ files
+    installed, missing = None, [str(error)]
+if installed is None and not missing:
+    missing = ["Engine distribution is missing"]
+for raw in installed.requires if installed else []:
     requirement = Requirement(raw)
     if requirement.marker is not None and not requirement.marker.evaluate({"extra": extra}):
         continue
@@ -228,7 +245,7 @@ def _verify_install(extra, expected_version, expected_source):
 
 
 class AddonManager:
-    """Inspect and install media and GGUF extras through the Fleet maintenance lock and Jobs."""
+    """Inspect and install declared Engine extras through the Fleet maintenance lock and Jobs."""
 
     def __init__(
         self,
@@ -334,29 +351,22 @@ class AddonManager:
 
     def _assert_idle(self):
         fleet = self.fleet
-        if fleet.stopping:
+        blocker = fleet.maintenance_blockers(include_transient=True)
+        if blocker == "stopping":
             raise RuntimeError("The app is shutting down")
-        if getattr(fleet, "engine_addon_installing", False):
+        if blocker == "engine_addon_installing":
             raise RuntimeError("An Engine add-on installation is already running")
-        if (
-            fleet.runners
-            or fleet.temporary
-            or fleet.downloads.any_alive()
-            or fleet.inflight
-            or fleet.reserved
-            or fleet.retiring
-            or fleet.leases
-        ):
+        if blocker == "jobs":
+            raise RuntimeError("Wait for running jobs before installing an Engine add-on")
+        if blocker is not None:
             raise RuntimeError(
                 "Unload all models and wait for active requests, jobs, and downloads before installing an Engine add-on"
             )
-        if fleet.jobs.running():
-            raise RuntimeError("Wait for running jobs before installing an Engine add-on")
         fleet.engine_addon_installing = True
 
     def install(self, body):
         if not isinstance(body, dict) or not isinstance(body.get("extra"), str) or body["extra"] not in ADDONS:
-            raise ValueError("extra must be media or gguf")
+            raise ValueError("extra must be media, gguf or finetune")
         if body.get("confirmed") is not True:
             raise ValueError("Explicit confirmation is required to install an Engine add-on")
         extra = body["extra"]
@@ -409,7 +419,7 @@ class AddonManager:
                         ["--no-binary", "llama-cpp-python", "--no-cache", "--reinstall-package", "llama-cpp-python"]
                     )
                 command.extend(requirements)
-                environment = os.environ.copy()
+                environment = child_environment()
                 if extra == "gguf":
                     hw = self.hardware_fn()
                     environment.pop("CMAKE_ARGS", None)
@@ -426,40 +436,22 @@ class AddonManager:
                     job.log.append(
                         f"GGUF build acceleration: CMAKE_ARGS={environment.get('CMAKE_ARGS', '(CPU/default build)')}"
                     )
-                options = (
-                    {"start_new_session": True}
-                    if os.name == "posix"
-                    else {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
-                )
                 job.check()
-                proc = subprocess.Popen(
+                process = start_cancellable_process(
                     command,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    bufsize=1,
                     env=environment,
-                    **options,
+                    cancel=job.cancel,
+                    interval=0.1,
+                    reap_group_on_exit=True,
+                    watcher_name="basal-ui-engine-addon-cancel",
                 )
-                finished = threading.Event()
-
-                def stop_on_cancel():
-                    while not finished.wait(0.1):
-                        if job.cancel.is_set():
-                            terminate(proc)
-                            return
-
-                threading.Thread(target=stop_on_cancel, name="basal-ui-engine-addon-cancel", daemon=True).start()
+                proc = process.proc
                 try:
                     for line in proc.stdout:
                         job.log.append(line.rstrip("\n"))
                     proc.wait()
                 finally:
-                    finished.set()
-                    if proc.poll() is None:
-                        terminate(proc)
+                    process.finish()
                 if job.cancel.is_set():
                     raise Cancelled()
                 if proc.returncode:

@@ -62,7 +62,7 @@ def _available_bytes() -> int | None:
             memory = _windows_memory()
             return memory[1] if memory else None
         if sys.platform == "darwin":
-            stats = subprocess.check_output(["vm_stat"], text=True)
+            stats = subprocess.check_output(["vm_stat"], text=True, timeout=5)
             page_size = int(re.search(r"page size of (\d+) bytes", stats).group(1))
             pages = {
                 name: int(re.search(rf"^{name}:\s+(\d+)\.", stats, re.MULTILINE).group(1))
@@ -84,9 +84,9 @@ def _ram() -> int | None:
         return memory[0] if memory else None
     try:
         if sys.platform == "darwin":
-            return int(subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True).strip())
+            return int(subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, timeout=5).strip())
         return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
-    except (OSError, ValueError, AttributeError):
+    except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
         return None
 
 
@@ -114,10 +114,13 @@ def _static() -> Hardware:
             props = torch.cuda.get_device_properties(0)
             capability = torch.cuda.get_device_capability(0)
             engines.add("cuda")
-            from basal.engine import gemma_fast_kernels
+            try:
+                from basal.engine import gemma_fast_kernels
 
-            if gemma_fast_kernels() is not None:
-                engines.add("gemma-fast")
+                if gemma_fast_kernels() is not None:
+                    engines.add("gemma-fast")
+            except Exception:  # noqa: BLE001 — optional kernels must not affect CUDA detection
+                pass
             if getattr(torch.version, "hip", None):  # ROCm PyTorch; Strix Halo = gfx1151 (Radeon 8060S)
                 engines.add("rocm")
                 arch = getattr(props, "gcnArchName", None)
@@ -185,13 +188,13 @@ def free_engine_memory() -> None:
 
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-        elif torch.backends.mps.is_available():
+        elif getattr(getattr(torch, "backends", None), "mps", None) and torch.backends.mps.is_available():
             torch.mps.empty_cache()
-    except ImportError:
+    except Exception:  # noqa: BLE001 — the runtime may be unavailable or its driver may have failed
         pass
     try:
         import mlx.core as mx
 
         mx.clear_cache()
-    except ImportError:
+    except Exception:  # noqa: BLE001 — MLX is optional and may fail while clearing the cache
         pass
