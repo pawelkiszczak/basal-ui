@@ -180,6 +180,38 @@ def test_shipped_calibration_resolution_uses_preset_and_layout(tmp_path):
         assert calibration.shipped_file(model, "vllm", "custom", layout="qfirst", adapter_dir=adapter) == own
 
 
+def test_calibration_engine_names_the_engine_a_model_is_read_as(monkeypatch):
+    """Engine 3.0.1+ loads a calibration file of its own for the LlamaGraph engine and the MLX Metal forward."""
+    monkeypatch.setattr(engine, "feature", lambda name: name == "engine_calibration")
+    metal, graph = {"mode": "mlx", "mlx_forward": "metal"}, {"mode": "fast", "llama_graph": "on"}
+    assert calibration.calibration_engine(metal) == {"llama_graph": False, "mlx_metal": True}
+    assert calibration.calibration_engine(graph) == {"llama_graph": True, "mlx_metal": False}
+    monkeypatch.setattr(engine, "feature", lambda name: False)
+    assert calibration.calibration_engine(metal) == calibration.calibration_engine(graph) == {}
+
+
+@pytest.mark.skipif(
+    not engine.feature("engine_calibration"), reason="needs an engine with CALIBRATION.llamagraph.json (3.0.1)"
+)
+def test_a_two_way_model_reads_the_calibration_file_of_the_engine_that_reads_it(tmp_path):
+    model = tmp_path / "model"
+    model.mkdir(exist_ok=True)
+    (model / "basal.json").write_text('{"layout":"canonical"}')
+    (model / "CALIBRATION.json").write_text(json.dumps({**FITTED, "thresholds": {}}))
+    metal = model / "CALIBRATION.mlx.metal.json"
+    metal.write_text(json.dumps(FITTED))
+    assert calibration.shipped_file(model, "mlx", options={"mode": "mlx", "mlx_forward": "metal"}) == metal
+    assert calibration.shipped_file(model, "mlx") == model / "CALIBRATION.json"  # read one way
+    assert calibration.served_certified({}, model, "mlx", {"mode": "mlx", "mlx_forward": "metal"}) == {
+        "0.05": {"choice": 0.93}
+    }
+    assert calibration.served_certified({}, model, "mlx", {"mode": "mlx"}) == {}
+    llamagraph = model / "CALIBRATION.llamagraph.json"
+    llamagraph.write_text(json.dumps(FITTED))
+    assert calibration.shipped_file(model, "fast", options={"mode": "fast", "llama_graph": "on"}) == llamagraph
+    assert calibration.shipped_file(model, "fast", options={"mode": "fast"}) == model / "CALIBRATION.json"
+
+
 def test_calibrate_refuses_an_unknown_model_and_a_model_over_the_budget(tmp_path):
     fleet = Fleet(
         models_dir_fn=lambda: tmp_path,
@@ -907,7 +939,9 @@ def test_layout_fit_selection_and_certification(tmp_path, monkeypatch, config):
         assert client.post("/api/calibrate", json={"id": "mini", "input": str(labelled)}).status_code == 202
         assert wait_job(client)["phase"] == "done"
         assert "--layout" not in calls[-1]
-        monkeypatch.setattr(engine, "feature", lambda name: name != "calibrate_layout")
+        monkeypatch.setattr(
+            engine, "feature", lambda name, original=engine.feature: name != "calibrate_layout" and original(name)
+        )
         runner.options["layout"] = "qfirst"
         assert client.get("/api/calibrations", params={"id": "mini"}).json()["calibrate_layout"] is False
         assert client.post("/api/calibrate", json={"id": "mini", "input": str(labelled)}).status_code == 400
@@ -937,7 +971,9 @@ def test_canonical_override_requires_layout_capability(tmp_path, monkeypatch, co
     import basal.prompt
 
     monkeypatch.setattr(basal.prompt, "model_layout", lambda path: "qfirst")
-    monkeypatch.setattr(engine, "feature", lambda name: name != "calibrate_layout")
+    monkeypatch.setattr(
+        engine, "feature", lambda name, original=engine.feature: name != "calibrate_layout" and original(name)
+    )
     settings.set_load_options("mini", {"layout": "canonical"})
     labelled = tmp_path / "labelled.jsonl"
     labelled.write_text('{"state":"s","question":"q?","options":["a","b"],"gold":0}\n')
@@ -974,7 +1010,9 @@ def test_canonical_default_needs_no_layout_capability(tmp_path, monkeypatch, con
         Path(argv[argv.index("--out") + 1]).write_text(json.dumps(FITTED))
 
     monkeypatch.setattr(calibrate, "main", fit)
-    monkeypatch.setattr(engine, "feature", lambda name: name != "calibrate_layout")
+    monkeypatch.setattr(
+        engine, "feature", lambda name, original=engine.feature: name != "calibrate_layout" and original(name)
+    )
     labelled = tmp_path / "labelled.jsonl"
     labelled.write_text('{"state":"s","question":"q?","options":["a","b"],"gold":0}\n')
     _, app = make_app(tmp_path)
@@ -1083,7 +1121,9 @@ def test_missing_model_snapshot_refits_saved_rows_without_engine_or_reservation(
         fitted = json.loads(Path(job["result"]["file"]).read_text())["fitted_on"]
         assert (fitted["layout"], fitted["model"]) == ("qfirst", "org/model") and "revision" not in fitted
         assert "shipped comparison is unavailable" in job["result"]["report"]
-        monkeypatch.setattr(engine, "feature", lambda name: name != "calibrate_layout")
+        monkeypatch.setattr(
+            engine, "feature", lambda name, original=engine.feature: name != "calibrate_layout" and original(name)
+        )
         unsupported = client.post("/api/calibrate", json={"id": "mini", "input": str(rows), "from_rows": True})
         assert unsupported.status_code == 400 and unsupported.json()["code"] == "calibration_layout_unsupported"
 

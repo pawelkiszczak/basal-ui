@@ -13,13 +13,18 @@ from packaging.version import InvalidVersion, Version
 
 ENGINE_REPO = "rkinas/basal"
 # every release basal-ui is tested with; CI runs each; the last is the pin
-TESTED_RELEASES = ("2.4.1", "2.5.0", "2.5.1", "2.6.0", "2.8.0")
-SUPPORTED_RANGE = ">=2.4.1,<2.9"  # bump with TESTED_RELEASES
+TESTED_RELEASES = ("2.4.1", "2.5.0", "2.5.1", "2.6.0", "2.8.0", "3.0.3")
+SUPPORTED_RANGE = ">=2.4.1,<3.1"  # bump with TESTED_RELEASES
 SUPPORTED = SpecifierSet(SUPPORTED_RANGE)
 UNCHECKED_ENV = "BASAL_UI_ENGINE_UNCHECKED"
 PINNED_RELEASE = TESTED_RELEASES[-1]
 ENGINE_URL = f"https://github.com/{ENGINE_REPO}/archive/refs/tags/v{PINNED_RELEASE}.tar.gz"
-INSTALL_HINT = f'uv pip install "basal @ {ENGINE_URL}"'
+# Engine 3.x is published as basal-engine, 2.x as basal. Both hold the same basal/ package: installed together they
+# overwrite each other's files (rkinas/basal docs/UPGRADING.md). The pin is 3.x.
+ENGINE_DISTRIBUTIONS = ("basal-engine", "basal")
+ENGINE_REQUIREMENT = f"{ENGINE_DISTRIBUTIONS[0]} @ {ENGINE_URL}"
+# --reinstall-package also repairs an Engine whose files another Engine package overwrote
+INSTALL_HINT = f'uv pip install --reinstall-package {ENGINE_DISTRIBUTIONS[0]} "{ENGINE_REQUIREMENT}"'
 
 
 def _spec(name):
@@ -31,19 +36,39 @@ def _spec(name):
         return None
 
 
+def distribution():
+    """importlib.metadata's Distribution of the installed Engine (basal-engine or basal), None for a source checkout
+    on sys.path; ValueError when both packages are installed."""
+    found = []
+    for name in ENGINE_DISTRIBUTIONS:
+        try:
+            found.append(importlib.metadata.distribution(name))
+        except importlib.metadata.PackageNotFoundError:
+            continue
+    if len(found) > 1:
+        names = " and ".join(dist.metadata["Name"] for dist in found)
+        raise ValueError(
+            f"two Engine packages are installed ({names}); they share the basal/ package, so neither can be trusted. "
+            f"Remove both and install one: uv pip uninstall basal basal-engine, then {INSTALL_HINT}"
+        )
+    return found[0] if found else None
+
+
 def installed():
     """(version, commit or None) of the Engine; SystemExit with the install command when it is missing or is the
-    unrelated PyPI "basal" (no basal.server)."""
+    unrelated PyPI "basal" (no basal.server), and when two Engine packages are installed."""
     if _spec("basal") is None or _spec("basal.server") is None:
         raise SystemExit(f"basal-ui needs the basal engine (rkinas/basal), not found. Install it: {INSTALL_HINT}")
     import basal
 
-    commit = None
     try:
-        direct = json.loads(importlib.metadata.distribution("basal").read_text("direct_url.json") or "{}")
+        dist = distribution()
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
+    commit = None
+    if dist is not None:
+        direct = json.loads(dist.read_text("direct_url.json") or "{}")
         commit = (direct.get("vcs_info") or {}).get("commit_id")
-    except importlib.metadata.PackageNotFoundError:  # a source checkout on sys.path
-        pass
     return getattr(basal, "__version__", "0"), commit
 
 
@@ -109,6 +134,11 @@ FEATURES = {
     "int8": lambda: "int8" in importlib.import_module("basal.server").MODES,
     # basal-viz --mode mlx / mlx-q8 reads the MLX engine's layers (2.5.0: basal/viz.py mlx_lens)
     "viz_mlx": lambda: hasattr(importlib.import_module("basal.viz"), "mlx_lens"),
+    # --mode mlx reads a two-way model (basal.json "two_way") as trained with --mlx-forward metal (3.0)
+    "two_way": lambda: "metal" in (serve_option("--mlx-forward") or ((), None))[0],
+    # the LlamaGraph engine and the MLX Metal forward load a calibration file of their own, CALIBRATION.llamagraph.json
+    # and CALIBRATION.mlx.metal.json (3.0.1, 3.0.2: basal/server.py calibration_file(llama_graph=, mlx_metal=))
+    "engine_calibration": lambda: _parameter("basal.server", "calibration_file", "llama_graph"),
     "router": lambda: _spec("basal.router") is not None,
     "attach": lambda: _spec("basal.attach") is not None,
     "finetune": lambda: _spec("basal.finetune") is not None,

@@ -19,6 +19,8 @@ import zipfile
 from contextlib import suppress
 from pathlib import Path, PurePosixPath
 
+from basal_ui import engine
+
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE_FILES = (
     "static/index.html",
@@ -227,9 +229,7 @@ def smoke(dist):
         engine_install = ["uv", "pip", "install", "--python", str(python)]
         if sys.platform.startswith("linux"):
             engine_install += ["--torch-backend", "cpu"]
-        engine_install += [
-            f"basal @ https://github.com/rkinas/basal/archive/refs/tags/v{_pinned_engine_version()}.tar.gz"
-        ]
+        engine_install += [engine.ENGINE_REQUIREMENT]
         _run(engine_install, cwd=private, env=env)
         help_result = _run([str(console), "--help"], cwd=private, env=env, timeout=60)
         if "--host" not in help_result.stdout or "--port" not in help_result.stdout:
@@ -252,23 +252,11 @@ def smoke(dist):
             _stop_app(process)
         return {
             "version": version,
-            "engine": _pinned_engine_version(),
+            "engine": engine.PINNED_RELEASE,
             "artifacts": artifact_names,
             "import": origin,
             "checks": ["resources", "missing-engine-refusal", "console-help", "loopback-status-html-assets"],
         }
-
-
-def _pinned_engine_version():
-    source = (ROOT / "basal_ui/engine.py").read_text()
-    match = re.search(r"(?m)^PINNED_RELEASE\s*=\s*TESTED_RELEASES\[-1\]", source)
-    releases = re.search(r"(?m)^TESTED_RELEASES\s*=\s*\(([^)]*)\)", source)
-    if not match or not releases:
-        raise ValueError("could not read pinned Engine release from basal_ui/engine.py")
-    values = re.findall(r"['\"]([^'\"]+)['\"]", releases.group(1))
-    if not values:
-        raise ValueError("basal_ui/engine.py has no tested Engine releases")
-    return values[-1]
 
 
 def main(argv=None):

@@ -31,9 +31,9 @@ dependencies = [
   "packaging>=23",
   "opentelemetry-api>=1.45.2",  # CVE-2026-126360 in FastAPI and MCP's transitive dependency
 ]
-# The engine (rkinas/basal) is not a runtime dependency: PyPI rejects direct-URL requirements and the PyPI "basal"
-# package is unrelated. basal_ui.engine.check() refuses to start without it; see README, "Install". Development pins it
-# in the dev group below (dependency groups are not published).
+# The engine (rkinas/basal) is not a runtime dependency: users install a supported release themselves (2.x from its
+# release archive, 3.x as basal-engine on PyPI), and the PyPI "basal" package is unrelated. basal_ui.engine.check()
+# refuses to start without it; see README, "Install". Development pins it in the dev group below (not published).
 
 [project.urls]
 Homepage = "https://github.com/pawelkiszczak/basal-ui"
@@ -49,13 +49,13 @@ e2e = ["playwright>=1.48"]
 
 [dependency-groups]
 dev = [
-    "basal",
+    "basal-engine",
     "torch",
     "pytest",
     "ruff>=0.17",
     "pre-commit>=4.6.2",
     "pytest-cov>=7.1.0",
-]  # basal: the newest engine release in the supported range
+]  # basal-engine: the newest engine release in the supported range
 
 [project.scripts]
 basal-ui = "basal_ui.__main__:main"  # checks the engine before basal_ui.app imports it
@@ -73,7 +73,7 @@ pythonpath = ["."]  # tests import shared stubs from tests.conftest and tests.te
 markers = ["e2e: end-to-end test of a real basal-ui with real models (BASAL_E2E=1; docs/E2E.md)"]
 
 [tool.uv.sources]
-basal = { url = "https://github.com/rkinas/basal/archive/refs/tags/v2.8.0.tar.gz" }
+basal-engine = { url = "https://github.com/rkinas/basal/archive/refs/tags/v3.0.3.tar.gz" }
 torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]  # CI and Linux dev: no CUDA wheels
 
 [[tool.uv.index]]

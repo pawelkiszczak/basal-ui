@@ -315,7 +315,7 @@ class Runner:
         """options: load options (basal_ui/options.py; their mode replaces the assessment's, except with media);
         temporary: a private child for a job (basal-calibrate): no API key (it is reached on loopback without one),
         no calibration selected in basal-ui, not remembered for auto-load; extra_args go to basal-serve last."""
-        options = load_options.non_default(load_options.validate(options, assessment.mode))
+        options = load_options.non_default(load_options.validate(options, assessment.mode, media, assessment.variant))
         if media:  # --media on: eager, or vLLM where chosen (prepare checks it can run)
             assessment = dataclasses.replace(assessment, mode="vllm" if options.get("mode") == "vllm" else "eager")
         elif options.get("mode"):
