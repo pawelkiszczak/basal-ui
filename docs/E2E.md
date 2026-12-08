@@ -10,7 +10,7 @@ They are skipped unless `BASAL_E2E=1`, so `pytest` stays fast.
 
 ```bash
 uv sync --group dev --extra mcp --extra e2e      # the dev group pins the engine release basal-ui is tested with
-uv pip install --reinstall-package basal "basal[mlx,media] @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.0.tar.gz"  # Apple Silicon with text and media coverage
+uv pip install --reinstall-package basal-engine "basal-engine[mlx,media] @ https://github.com/rkinas/basal/archive/refs/tags/v3.0.3.tar.gz"  # Apple Silicon with text and media coverage
 uv run --no-sync playwright install chromium     # once: the page tests drive Chromium
 BASAL_E2E=1 uv run --no-sync pytest tests/e2e -v -rs  # minutes; -rs lists what this machine skipped and why
 ```
@@ -38,6 +38,7 @@ point `TRITON_CACHE_DIR` and `TORCHINDUCTOR_CACHE_DIR` at a directory you own.
 | `mlx_model` | an MLX port of basal-2.0 / 1.5 / 1.0 (`BASAL_E2E_MLX_MODEL`) | Inspect with basal-viz `--mode mlx` (engine 2.5.0, Apple Silicon) |
 | `pico_model` | basal-omni-pico in bf16 (`BASAL_E2E_PICO_MODEL`) | basal-omni-pico with `--mode mlx` (engine 2.5.0, Apple Silicon) |
 | Audio-capable model | a downloaded model with an available media Backend (`BASAL_E2E_MEDIA_MODEL`, e.g. `Remek/basal-omni-1.0-max`) | Playground microphone capture and real audio inference with the Engine media extra |
+| Two-way models | a basal-3.0 MLX port and a bf16 basal-omni-2.0 model (`BASAL_E2E_TWO_WAY_LLAMA`, `BASAL_E2E_TWO_WAY_GEMMA`; by default `Remek/basal-3.0-mini-MLX-8bit` and `Remek/basal-omni-2.0-nano`) | two-way reading on Engine 3.0: the MLX Metal forward and the Engine's own forward, with the modes that would read one way refused |
 
 A fixture with no model on disk skips its tests; `BASAL_E2E_DOWNLOAD=1` downloads `Remek/basal-2.0-mini` (bf16,
 3.2 GB: runnable on CUDA, Apple Silicon and the CPU) through basal-ui's Download button instead. Other variables:
@@ -90,6 +91,7 @@ See [the release procedure](../CONTRIBUTING.md#local-qualification-and-publicati
 | `test_calibration.py` | custom calibration | task questions (classify) fitted with the engine in basal-ui's process and its memory released; a file of another model imported with basal-serve's warning and its report; a fit against a temporary uncalibrated child, its report and listing, the child's memory released; selecting the file: Restart to apply, `--calibration`, no calibration warning; back to the shipped file; cancel; refused inputs (with the problem line) |
 | `test_engine_features.py` | 2.3.1 integration | real CPU packed and MLX packed loads, inference and restart; child health idle counters; Chromium with explicitly simulated 422/503/500 responses, missing/unreachable counters, warning rendering, packed and cache help |
 | `test_load_options.py` | load options | every mode of `MODE_ORDER` with reasons for the unavailable ones and the default available; options in the command; `--context-overflow refuse` returning 422; invalid / unavailable options refused; the Engine's refusal of prefix cache with `--deterministic`, before restart when the parser supports preflight or on the model's row after start; remembered options used by a plain load |
+| `test_two_way.py` | two-way models (engine 3.0) | basal-3.0 loads in `mlx` with the Metal forward, answers and shows the Metal engine's own calibration file, while the one-way forward is refused by name; the Load options dialog shows that forward; basal-omni-2.0 loads `eager` on mps and answers, while `mlx` and `mps` are refused with the two-way reason |
 | `test_backends.py` | the backend manager | an explicit inference test of a downloaded model on an installed backend in an isolated app; browser navigation, filtering and dialogs ([BACKENDS.md](BACKENDS.md#verification)) |
 | `test_recording.py` | audio Decisions | Chromium captures a synthetic microphone clip, submits mono 16 kHz PCM WAV, and a real audio-capable Engine returns a Decision with audio token usage |
 | `test_batch.py` | batch | every line answered in order, the summary, paging, the download; not counted in the statistics; cancel without an output file; refused files |
@@ -168,6 +170,50 @@ screenshot was captured from that real model. A separate load used copied metada
 calibration and read the shared weights through a symlink: Engine 2.8 emitted its origin warning and the model row
 showed it. Settings and auxiliary caches were isolated. This is not the complete release E2E gate; CUDA and other
 hardware remain untested.
+
+## Focused Engine 3.0.3 verification, 2026-12-08
+
+Development verification for [#234](https://github.com/pawelkiszczak/basal-ui/issues/234), not qualification of the
+current release candidate. Host: macOS 27.0.1, arm64, Python 3.13.11, Engine 3.0.3 from upstream tag `v3.0.3`
+([`1081637`](https://github.com/rkinas/basal/commit/1081637d3cd1fb9e76cc804eceb9d1a6ae439b7a)),
+Playwright 1.64.1 and Chromium 156.0.8078.4. Model weights were already cached; inference ran offline.
+
+| Model | Snapshot | Execution mode |
+|---|---|---|
+| `Remek/basal-3.0-mini-MLX-8bit` | `ef298c0bc09c82b26055000988a42d9103f0f102` | `mlx`, Metal forward |
+| `Remek/basal-omni-2.0-nano` | `2702c64c4528d3dbe925e1aa5a6c38d80f245a0a` | `eager`, MPS device |
+
+| Check | Observed result |
+|---|---|
+| Scoped compatibility tests on Engine 3.0.3 | 450 passed |
+| Same tests on Engine 2.8.0 | 449 passed, 1 capability skip |
+| Same tests on Engine 2.4.1 | 439 passed, 11 capability skips |
+| Focused real-model and Chromium E2E | 7 passed, no skips |
+| Wheel/sdist smoke with isolated installed-wheel startup | Passed: bundled resources, missing-Engine guidance, console help, loopback status, HTML and assets |
+| Ruff lint and format check | Passed |
+
+The scoped unit files were `test_engine_gate.py`, `test_ui_addons.py`, `test_ui_updates.py`, `test_ui_catalog.py`,
+`test_ui_options.py`, `test_ui_i18n.py`, `test_package_smoke.py`, `test_release_gate.py`, `test_ui_calibration.py`
+and `test_ui_app.py`. The final installation-guidance adjustment also passed all 69 catalog/i18n tests on each
+of these three Engine versions.
+
+Reproduce the focused hardware checks after the setup above, with both snapshots available in the configured cache:
+
+```sh
+BASAL_E2E=1 HF_HUB_OFFLINE=1 \
+BASAL_E2E_MODEL=Remek/basal-3.0-mini-MLX-8bit \
+BASAL_E2E_SECOND_MODEL=Remek/basal-omni-2.0-nano \
+uv run --no-sync pytest -q -rs \
+  tests/e2e/test_two_way.py tests/e2e/test_lifecycle.py \
+  tests/e2e/test_models.py::test_two_models_answer_behind_one_api_port_with_a_key \
+  tests/e2e/test_models.py::test_restart_unload_logs_and_the_download_button \
+  tests/e2e/test_load_options.py::test_remembered_options_are_used_by_a_plain_load
+```
+
+These checks cover two-way Decisions, the Metal engine's Shipped calibration, named refusals of one-way settings,
+the Load options dialog, authenticated Gateway routing, Saved load settings, restart/unload, auto-load and child
+cleanup. They do not replace the complete release gate. CUDA, including LlamaGraph and FP8, CPU-native two-way
+inference and other ports remain unverified here; existing experimental-port labels are unchanged.
 
 ## Stage gate, engine 2.5.1, 2026-11-02
 

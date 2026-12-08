@@ -17,7 +17,8 @@ make screenshots             # refresh docs/images (see "Screenshots")
 
 `make install` syncs the environment from the lockfile; the dev group's `[tool.uv.sources]` pin decides which engine
 release it installs. `make engine REF=…` switches to another release-tag archive or a fork ref for a trial — a later
-`make install` restores the pinned tag. An Engine outside `SUPPORTED_RANGE` starts only with
+`make install` restores the pinned tag. Engine 3.x installs as `basal-engine` and 2.x as `basal`; the two packages
+share the `basal/` files, so `make engine` removes both names first. An Engine outside `SUPPORTED_RANGE` starts only with
 `BASAL_UI_ENGINE_UNCHECKED=1` (see the README, "Experimental engine").
 
 ## Code style
@@ -206,7 +207,8 @@ manual release gate, not a two-person review. The workflow independently enforce
 is the pin, `PINNED_RELEASE`) and `SUPPORTED_RANGE`. CI's engine matrix is generated from `TESTED_RELEASES`. To move:
 
 1. Edit `TESTED_RELEASES` and `SUPPORTED_RANGE` in `basal_ui/engine.py`.
-2. Edit the `basal` url in `pyproject.toml` `[tool.uv.sources]` (uv cannot read Python) and run `uv lock`.
+2. Edit the pinned package and url in `pyproject.toml` `[tool.uv.sources]` (uv cannot read Python) and run `uv lock`;
+   when the package name changes (Engine 3.x is `basal-engine`, 2.x `basal`), name it in the `dev` group too.
 3. Edit the install lines and the engine badge in `README.md`, and the install line in `docs/E2E.md`.
 
 `make test` (`tests/test_engine_gate.py::test_every_pin_names_the_tested_release`) fails until they all agree.

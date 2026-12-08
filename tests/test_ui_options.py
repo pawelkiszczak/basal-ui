@@ -59,7 +59,8 @@ def test_limits_probe_validation_and_flags(monkeypatch):
         with pytest.raises(ValueError):
             options.validate({key: 0})
         assert options.args({key: value}) == ["--" + key.replace("_", "-"), str(value)]
-    assert options.validate({"request_timeout": None, "stall_s": None})["stall_s"] is None
+    kept = options.validate({"request_timeout": None, "stall_s": None})  # None: each limit at the Engine's default
+    assert kept["request_timeout"] is None and kept["stall_s"] == options.DEFAULTS["stall_s"]
 
 
 def test_installed_engine_limit_parser_defaults_and_round_trip():
@@ -81,6 +82,86 @@ def test_installed_engine_limit_parser_defaults_and_round_trip():
             continue
         assert options.DEFAULTS[key] == getattr(parsed, key)
         assert getattr(parser().parse_args(options.args({key: value})), key) == value
+
+
+@pytest.mark.parametrize("default", [None, "auto"])
+def test_stall_detection_follows_the_installed_engine(monkeypatch, default):
+    """--stall-s: seconds before Engine 3.0 (None: off); auto, off or seconds since (None: the Engine's default)."""
+    monkeypatch.setattr(options, "serve_option", lambda flag: ((), None))
+    monkeypatch.setattr(options, "DEFAULTS", {**options.DEFAULTS, "stall_s": default})
+    monkeypatch.setattr(options, "STALL_WORDS", ("auto", "off") if default else ())
+    assert options.validate({"stall_s": None})["stall_s"] == default
+    for word in ("auto", "off"):
+        if default:
+            assert options.args({"stall_s": word}) == (["--stall-s", word] if word != default else [])
+        else:
+            with pytest.raises(ValueError, match="stall_s must be a number"):
+                options.validate({"stall_s": word})
+    assert options.args({"stall_s": 30}) == ["--stall-s", "30"]
+    with pytest.raises(ValueError, match="stall_s must be above 0"):
+        options.validate({"stall_s": 0})
+
+
+BASAL_3 = Variant("mini", "Remek/basal-3.0-mini", "basal-3.0", "mini", "bf16", "bf16", None, 100, False, two_way=True)
+BASAL_3_MLX = Variant(
+    "mini-mlx",
+    "Remek/basal-3.0-mini-MLX-8bit",
+    "basal-3.0",
+    "mini",
+    "MLX-8bit",
+    "MLX 8-bit",
+    None,
+    100,
+    False,
+    two_way=True,
+)
+OMNI_2 = Variant(
+    "nano", "Remek/basal-omni-2.0-nano", "basal-omni-2.0", "nano", "bf16", "bf16", None, 100, True, two_way=True
+)
+
+
+def flags_of(options_dict, mode):
+    flags = options.args(options_dict, mode)
+    return dict(zip(flags[::2], flags[1::2], strict=True))
+
+
+def test_two_way_models_load_as_trained(monkeypatch):
+    """basal.json "two_way" (Engine 3.0): --mode mlx needs the Metal forward and a Llama model in the CUDA graph
+    engine --llama-graph on; a Gemma 4 model on Apple Silicon runs eager, where MLX and mps read it one way."""
+    for module in (options, catalog):
+        monkeypatch.setattr(module, "feature", lambda name: True)
+    monkeypatch.setattr(
+        options,
+        "CHOICES",
+        {**options.CHOICES, "mlx_forward": ("mlx-lm", "basal", "metal"), "llama_graph": ("on", "off")},
+    )
+    monkeypatch.setattr(options, "serve_flags", lambda: engine.serve_flags() | {"--llama-graph", "--mlx-forward"})
+    for variant in (BASAL_3, BASAL_3_MLX):
+        assert catalog.assess(variant, APPLE).mode == "mlx"
+        assert flags_of(options.validate({}, "mlx", variant=variant), "mlx") == {"--mlx-forward": "metal"}
+    assert flags_of(options.validate({}, "fast", variant=BASAL_3), "fast") == {
+        "--llama-graph": "on",
+        "--template-prefix": "off",
+    }
+    # the user's one-way choice is refused by name, never replaced by the reading the model needs
+    for variant, mode, key, chosen in (
+        (BASAL_3_MLX, "mlx", "mlx_forward", "mlx-lm"),
+        (BASAL_3, "fast", "llama_graph", "off"),
+        (BASAL_3, "fast", "template_prefix", "on"),
+    ):
+        with pytest.raises(ValueError, match=f"load option {key}: a two-way Llama model is read as trained"):
+            options.validate({key: chosen}, mode, variant=variant)
+    for variant, mode in ((BF16, "mlx"), (BF16, "fast"), (OMNI_2, "eager"), (BASAL_3, "eager")):
+        assert options.reading_options(variant, mode) == {}
+    llama = {m["mode"]: m for m in options.available_modes(BASAL_3, APPLE, catalog.assess(BASAL_3, APPLE))}
+    assert llama["mlx"]["available"] and llama["mlx"]["default"]
+    assert (llama["mps"]["reason_code"], llama["eager"]["reason_code"]) == ("two_way_llama", "two_way_llama")
+    gemma = {m["mode"]: m for m in options.available_modes(OMNI_2, APPLE, catalog.assess(OMNI_2, APPLE))}
+    assert gemma["eager"]["available"] and gemma["eager"]["default"]
+    assert (gemma["mlx"]["reason_code"], gemma["mps"]["reason_code"]) == ("two_way_gemma", "two_way_gemma")
+    # an Engine without the Metal forward adds nothing: the model stays the user's to configure
+    monkeypatch.setattr(options, "feature", lambda name: False)
+    assert options.validate({}, "mlx", variant=BASAL_3)["mlx_forward"] == options.DEFAULTS["mlx_forward"]
 
 
 PICO = Variant("pico", "Remek/basal-omni-pico", "basal-omni", "pico", "bf16", "bf16", None, 100, True, recurrent=True)
@@ -613,15 +694,19 @@ def test_pico_modes_follow_basal_serve_refusals(monkeypatch):
     for mode in ("fast-exit", "mps"):
         assert modes[mode]["reason"] == options.RECURRENT_REASON
     for mode in ("fp8", "nvfp4"):
-        assert not modes[mode]["available"] and "Qwen3.5" in modes[mode]["reason"]
+        # Engine 3.0 serves Qwen3.5 in fp8 at gated shapes it reads from the model; the others are refused here
+        assert modes[mode]["available"] is (mode == "fp8" and not options.gdn_refused("fp8", device=False))
     assert modes["mlx"]["reason"] == modes["mlx-q8"]["reason"] == options.MLX_RECURRENT_REASON
     no_fla = {m["mode"]: m for m in options.available_modes(pico, CUDA, catalog.assess(pico, CUDA))}
     assert no_fla["fast"]["reason"] == no_fla["fast-nocompile"]["reason"] == options.FLA_REASON
     assert [m for m, row in no_fla.items() if row["default"]] == ["eager"]
     options.check_combination(pico, fla, options.validate({}, "fast"), "fast")
-    for refused in ({"long_lane": True}, {"quant": "fp8"}):  # refused by 2.4.1 and 2.5.0 alike
+    refused = [{"long_lane": True}]  # refused by 2.4.1 and 2.5.0 alike
+    if options.gdn_refused("fp8", device=False):  # before 3.0; 3.0 checks fp8 against the model at load
+        refused.append({"quant": "fp8"})
+    for chosen in refused:
         with pytest.raises(ValueError, match=r"Qwen3\.5"):
-            options.check_combination(pico, fla, options.validate(refused), "fast")
+            options.check_combination(pico, fla, options.validate(chosen), "fast")
     if "--long-lane-gdn" in engine.serve_flags():  # 2.5.1 serves the long lane with --long-lane-gdn on
         options.check_combination(pico, fla, options.validate({"long_lane": True, "long_lane_gdn": True}), "fast")
     # basal-serve 2.4.1 refuses these in the graph engine, 2.5.0 serves them: basal-ui asks the engine (gdn_graph.refused)

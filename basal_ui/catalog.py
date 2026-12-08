@@ -12,10 +12,11 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
+from .engine import feature
 from .hardware import Hardware
 
 _REPO_RE = re.compile(
-    r"^basal-(omni-)?(\d+\.\d+)-(mini|max|ultra|\d+(?:\.\d+)?B)"
+    r"^basal-(omni-)?(\d+\.\d+)-(nano|mini|max|ultra|\d+(?:\.\d+)?B)"
     r"(?:-(FP8|NVFP4|GGUF|MLX(?:-8bit|-6bit|-bf16|-fp4)?|oQ6e))?$"
 )
 _PICO_RE = re.compile(r"^basal-omni-(pico)(?:-(FP8|NVFP4|GGUF|MLX(?:-8bit)?))?$")
@@ -23,7 +24,7 @@ ATTACHABLE = ("Qwen/Qwen3-4B",)
 ATTACH_REVISION = "1cfa9a7208912126459214e8b04321603b3df60c"
 ATTACHED_MODE_REASON = "attached models serve in eager, mps, mlx, mlx-q8 or fast"
 _BASE_FILES = ("*.json", "*.jinja", "*.model", "*.txt")
-TIER_ORDER = {"pico": 0, "mini": 1, "1.5B": 2, "4.5B": 3, "max": 4, "ultra": 5}
+TIER_ORDER = {"pico": 0, "nano": 1, "mini": 2, "1.5B": 3, "4.5B": 4, "max": 5, "ultra": 6}
 AUTHORS = ("Remek", "pawelkiszczak", "agentGreg")
 CURRENT_TEXT_FAMILY = "basal-2.0"
 # docs/HARDWARE.md, Recommendation: bf16 on data-centre GPUs (launch-bound at batch 1) and on the RTX 4090 (FP8
@@ -50,6 +51,9 @@ ASSESSMENT_TEMPLATES = {
     "cuda_capability": "The basal engine needs an NVIDIA GPU with compute capability 8.0+ (Ampere or newer); on this GPU use a GGUF file with basal[gguf].",
     "omni_apple_dependency": "basal-omni on Apple Silicon needs mlx and mlx-lm: install basal[mlx].",
     "omni_hardware": "basal-omni needs an NVIDIA GPU or Apple Silicon.",
+    "two_way_engine": "a two-way model (basal.json two_way) needs basal engine 3.0 or newer",
+    "two_way_mlx": "a two-way Llama model on Apple Silicon is read as trained by the MLX Metal forward: install basal-engine[mlx].",
+    "two_way_hardware": "a two-way Llama model is read as trained by --llama-graph on (NVIDIA GPU) or the MLX Metal forward (Apple Silicon).",
     "media_absent": "this checkpoint has no image or audio encoder",
     "media_dependency": "images and audio need pillow, soundfile, scipy and torchvision: install basal[media]",
     "suggest_recommended": "{tier} in {label}: needs about {estimate} GB of {memory} GB available",
@@ -168,6 +172,10 @@ MEDIA_KINDS = {
 # them, 2.5.0's --mode mlx serves them from bf16 weights (basal/engine.py MLXBackend; basal_ui.options, "mlx_recurrent")
 # (basal/server.py:default_mode, basal/gdn_graph.py:refused, default_fast).
 RECURRENT_MODELS = {("basal-omni", "pico")}
+# Checkpoints trained with two-way reading (their basal.json sets "two_way"; Engine 3.0 reads each question with the
+# whole state): the bf16, FP8 and MLX ports of basal-3.0 (Bielik, a Llama model) and the bf16 basal-omni-2.0
+# (Gemma 4). GGUF files and the MLX ports of basal-omni-2.0 read one way by design.
+TWO_WAY_PORTS = {("basal-3.0", "bf16"), ("basal-3.0", "FP8"), ("basal-3.0", "MLX-8bit"), ("basal-omni-2.0", "bf16")}
 
 
 @dataclass(frozen=True)
@@ -191,6 +199,7 @@ class Variant:
     local_dir: str | None = None
     attached_format: int | None = None
     exit_heads: bool = False  # the repository ships exit_heads/heads.pt (--mode fast-exit)
+    two_way: bool = False  # TWO_WAY_PORTS
 
     @property
     def community(self) -> bool:
@@ -347,6 +356,7 @@ def _variants(
             (family, tier) in RECURRENT_MODELS,
             cache_revision,
             exit_heads=EXIT_HEADS in files,
+            two_way=(family, port) in TWO_WAY_PORTS,
         )
 
     if port == "GGUF":
@@ -496,9 +506,11 @@ def _mode(v: Variant, hw: Hardware) -> tuple[str | None, str | None]:
     hardware_reason = _quantized_hardware_reason(v, hw)
     if hardware_reason:
         return None, hardware_reason
+    if v.two_way and not feature("two_way"):
+        return None, _text("two_way_engine")
     if v.port == "FP8":
-        if v.family == CURRENT_TEXT_FAMILY:  # loaded as stored by the basal engine
-            return "fast", None
+        if v.two_way or v.family == CURRENT_TEXT_FAMILY:  # loaded as stored by the basal engine
+            return ("fp8" if v.two_way else "fast"), None
         if "vllm" not in hw.engines:
             return None, _text("fp8_vllm")
         return "vllm", None
@@ -506,6 +518,14 @@ def _mode(v: Variant, hw: Hardware) -> tuple[str | None, str | None]:
         if "vllm" not in hw.engines:
             return None, _text("nvfp4_vllm")
         return "vllm", None
+    if v.two_way:  # read as trained by the MLX Metal forward, LlamaGraph or the engine's own Gemma 4 forward
+        if hw.platform == "apple":
+            if v.family != "basal-3.0":
+                return "eager", None  # Gemma 4: the engine's own forward, on mps
+            if "mlx" not in hw.engines:
+                return None, _text("two_way_mlx")
+        elif v.family == "basal-3.0" and hw.platform != "cuda":
+            return None, _text("two_way_hardware")
     if v.port.startswith("MLX"):
         if hw.platform != "apple":
             return None, _text("mlx_hardware")

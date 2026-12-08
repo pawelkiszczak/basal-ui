@@ -18,6 +18,7 @@ from pathlib import Path
 
 from basal.server import MODES, calibration_file, calibration_layout, calibration_mismatch, certified, model_identity
 
+from . import engine
 from .hardware import free_engine_memory
 
 READY_POLL_S = 0.5
@@ -184,12 +185,29 @@ def certified_table(cal):
     return table
 
 
-def shipped_file(local_dir, mode, preset=None, quant=None, layout="canonical", adapter_dir=None) -> Path:
-    """The calibration file basal-serve loads for the model in `mode` without --calibration (adapter_dir: only with
-    an engine that takes --adapter)."""
+def calibration_engine(options) -> dict:
+    """What the Engine's calibration_file and load_calibration ask about the engine a model runs as: 3.0.1+ gives
+    the LlamaGraph engine (--llama-graph on) and the MLX Metal forward (--mlx-forward metal) a calibration file of
+    their own (CALIBRATION.llamagraph.json, CALIBRATION.mlx.metal.json). {} for an Engine without them."""
+    if not engine.feature("engine_calibration"):
+        return {}
+    return {"llama_graph": options.get("llama_graph") == "on", "mlx_metal": options.get("mlx_forward") == "metal"}
+
+
+def shipped_file(local_dir, mode, preset=None, quant=None, layout="canonical", adapter_dir=None, options=None) -> Path:
+    """The calibration file basal-serve loads for the model in `mode` without --calibration: with `options`, the ones
+    it runs with, which name the LlamaGraph engine or the MLX Metal forward (adapter_dir: only with an engine that
+    takes --adapter)."""
     kind, default_quant = MODES[mode][:2]
     return calibration_file(
-        Path(local_dir), kind, None, quant or default_quant, preset, layout, *([adapter_dir] if adapter_dir else [])
+        Path(local_dir),
+        kind,
+        None,
+        quant or default_quant,
+        preset,
+        layout,
+        *([adapter_dir] if adapter_dir else []),
+        **calibration_engine(options or {}),
     )
 
 
@@ -222,6 +240,7 @@ def served_certified(entry, local_dir, mode, options, selected=None) -> dict:
                 preset=options.get("vllm_preset"),
                 layout=options.get("layout") or model_layout(Path(local_dir)),
                 adapter=adapter,
+                **calibration_engine(options),
             )
             if warning or calibration_mismatch(cal, str(local_dir), Path(local_dir), adapter=adapter):
                 return {}
@@ -238,6 +257,7 @@ def served_certified(entry, local_dir, mode, options, selected=None) -> dict:
                 options.get("quant"),
                 options.get("layout") or model_layout(Path(local_dir)),
                 options.get("adapter"),
+                options,
             )
         )
         cal = json.loads(path.read_text(encoding="utf-8"))

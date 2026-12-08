@@ -16,7 +16,8 @@ Until 0.2.0 is published to PyPI, install the release candidate from the [README
 make run ARGS='--port 7860'           # then open http://127.0.0.1:7860
 ```
 
-The Engine install takes the extra of the machine (`basal[mlx]`, `basal[gguf]`, `basal[fp8]`, `basal[vllm]`, …).
+The Engine install takes the extra of the machine (`basal-engine[mlx]`, `basal-engine[gguf]`, `basal-engine[fp8]`,
+`basal-engine[vllm]`, …; `basal[…]` for 2.x releases).
 The UI's separate `mcp` extra enables its API server's MCP endpoint; `make install` includes it.
 
 ## Attached models
@@ -375,6 +376,11 @@ rank candidates (`--rank-max-candidates`), vLLM's overlapping engine calls
 out with a visible availability reason, and a saved non-default value is refused with that reason instead of
 reaching a basal-serve that would not know the flag; the defaults emit nothing, so a configuration saved on 2.4.1
 loads unchanged.
+
+**Two-way models** (Engine 3.0: `basal-3.0`, `basal-omni-2.0`) are read as trained only by some engines. A load adds
+the reading its mode needs (the MLX Metal forward, or `--llama-graph on`), a mode that would read the model one way
+is unavailable with its reason, and a load option set to such a reading is refused with that reason. The calibration
+panel then shows the calibration file of the engine that reads the model.
 
 **Presets**
 save a set of options under a name to apply to any model; the Playground saves requests the same way (**Saved

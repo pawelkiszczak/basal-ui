@@ -183,9 +183,9 @@ function renderHardware(data) {
   $('#engines').innerHTML = (data.engines || []).map(x => `<span class="chip">${esc(x)}</span>`).join('') || `<span class="muted">${t('No engines detected')}</span>`;
 }
 function familyOrder(family) {
-  return ({'basal-2.0':6,'basal-omni-1.1':5,'basal-omni-1.0':4,'basal-omni':3,'basal-1.5':2,'basal-1.0':1})[family] || 0;
+  return ({'basal-3.0':8,'basal-omni-2.0':7,'basal-2.0':6,'basal-omni-1.1':5,'basal-omni-1.0':4,'basal-omni':3,'basal-1.5':2,'basal-1.0':1})[family] || 0;
 }
-function tierOrder(tier) { return ({pico:0,mini:1,'1.5B':2,'4.5B':3,max:4,ultra:5})[tier] ?? 9; }
+function tierOrder(tier) { return ({pico:0,nano:1,mini:2,'1.5B':3,'4.5B':4,max:5,ultra:6})[tier] ?? 9; }
 let backendModelFilter=null, recommendationBackend='automatic', modelSequence=0, modelCatalogError='';
 function renderModels(data) {
   modelData = data.models || [];
@@ -2556,7 +2556,7 @@ const OPTION_SECTIONS=[
   ['Scheduling',['scheduler','long_lane','long_lane_gdn','long_tokens','long_share','long_slice_ms','rank_max_candidates']],
   ['Server limits',['max_requests','request_timeout','max_body_mb','max_branches','max_prompt_mb','stall_s']],
   ['Context',['layout','context_overflow','truncate_head','max_len']],
-  ['Kernels (CUDA graph engine)',['gemma_attn','merge','lean','tree','batches','readout_layer','template_prefix','fp8_accum']],
+  ['Kernels (CUDA graph engine)',['gemma_attn','llama_graph','merge','lean','tree','batches','readout_layer','template_prefix','fp8_accum']],
   ['Quantization',['fp8_scaling','fp8_bf16_layers','quant_load','nvfp4_amax','nvfp4_scope']],
   ['vLLM',['vllm_overlap']],
   ['Gemma 4',['global_attn']],
@@ -2630,7 +2630,8 @@ const OPTION_FIELDS={
   prepared:{label:'Prepared kernels',kind:'text',placeholder:'auto, off or a directory',compiledGraph:true},
   compile_scope:{label:'Compile scope',kind:'select',values:['model','layer'],graphOnly:true,compiledOnly:true},
   graph_memory_gb:{label:'Graph memory (GiB)',kind:'num',attrs:'min="0" step="any"',placeholder:'free memory at start-up',graphOnly:true},
-  mlx_forward:{label:'MLX forward',kind:'select',values:['mlx-lm','basal'],modes:['mlx','mlx-q8']},
+  mlx_forward:{label:'MLX forward',kind:'select',values:['mlx-lm','basal','metal'],modes:['mlx','mlx-q8']},
+  llama_graph:{label:'LlamaGraph engine (two-way Llama / Bielik models)',kind:'select',values:['off','on'],modes:GRAPH_MODES},
   mlx_compute:{label:'MLX compute',kind:'select',values:['auto','bf16'],modes:['mlx','mlx-q8']},
   order_average:{label:'Average K option orders',kind:'num',attrs:'min="2" step="1"',placeholder:'off'},
   reread:{label:'Reread uncertain answers below',kind:'num',attrs:'min="0" max="1" step="any"',placeholder:'off'},

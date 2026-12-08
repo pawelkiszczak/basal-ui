@@ -1,5 +1,6 @@
 """Safe Engine add-on inventory, provenance, and maintenance behavior."""
 
+import importlib.metadata
 import os
 import threading
 import time
@@ -12,6 +13,17 @@ from basal_ui.fleet import ComparisonRunner
 from basal_ui.jobs import Jobs
 
 SOURCE = "git+https://github.com/example/basal.git@" + "a" * 40
+
+
+def only(name, distribution):
+    """importlib.metadata.distribution holding only this Engine package (the other name is not installed)."""
+
+    def lookup(asked):
+        if asked != name:
+            raise importlib.metadata.PackageNotFoundError(asked)
+        return distribution
+
+    return lookup
 
 
 @pytest.fixture(autouse=True)
@@ -94,13 +106,40 @@ def test_engine_info_accepts_installed_unhashed_rkinas_archive_without_reinstall
         version="2.4.1",
         read_text=lambda name: '{"url":"https://download.example/basal.whl","archive_info":{}}',
     )
-    monkeypatch.setattr(addons.importlib.metadata, "distribution", lambda name: distribution)
+    monkeypatch.setattr(addons.importlib.metadata, "distribution", only("basal", distribution))
 
     version, source, extras = addons._engine_info()
     assert version == "2.4.1"
     assert source.startswith("https://download.example/basal.whl")
     assert "PEP 610 identity sha256:" in source
     assert extras == {"media", "gguf"}
+
+
+def test_engine_info_names_an_index_install_by_name_and_version(monkeypatch):
+    """basal-engine from a package index has no direct_url.json: its provenance is its name and version."""
+
+    class Metadata(dict):
+        def get_all(self, name, default=None):
+            return self.get(name, default)
+
+    distribution = SimpleNamespace(
+        metadata=Metadata({"Name": "basal-engine", "Provides-Extra": ["media", "gguf"]}),
+        files=["basal/server.py"],
+        version="3.0.3",
+        read_text=lambda name: None,
+    )
+    monkeypatch.setattr(addons.importlib.metadata, "distribution", only("basal-engine", distribution))
+    assert addons._engine_info() == ("3.0.3", "basal-engine==3.0.3 (package index)", {"media", "gguf"})
+
+
+def test_two_engine_packages_are_reported_with_the_removal(monkeypatch):
+    monkeypatch.setattr(
+        addons.importlib.metadata, "distribution", lambda name: SimpleNamespace(metadata={"Name": name})
+    )
+    with pytest.raises(RuntimeError, match="two Engine packages are installed"):
+        addons._engine_info()
+    with pytest.raises(RuntimeError, match="two Engine packages are installed"):
+        addons._engine_requirements("media")
 
 
 def test_only_selected_extra_requirements_are_extracted_from_engine_metadata(monkeypatch):
@@ -118,7 +157,7 @@ def test_only_selected_extra_requirements_are_extracted_from_engine_metadata(mon
             "bad @ https://packages.example/bad.whl ; extra == 'media'",
         ],
     )
-    monkeypatch.setattr(addons.importlib.metadata, "distribution", lambda name: distribution)
+    monkeypatch.setattr(addons.importlib.metadata, "distribution", only("basal", distribution))
     with pytest.raises(RuntimeError):
         addons._engine_requirements("media")
     distribution.requires.pop()

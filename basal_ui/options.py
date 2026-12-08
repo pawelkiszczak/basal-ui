@@ -94,6 +94,7 @@ DEFAULTS = {
     "think_log": "basal-think-vllm.log",
     # the engine 2.5 load options (unavailable_options(): a flag the installed basal-serve lacks is refused)
     "mlx_forward": "mlx-lm",
+    "llama_graph": (serve_option("--llama-graph") or ((), "off"))[1],  # LlamaGraph, the two-way Llama engine (3.0)
     "mlx_compute": "auto",
     "order_average": None,
     "reread": None,
@@ -115,6 +116,8 @@ DEFAULTS = {
     "long_lane_gdn": False,
     "rank_max_candidates": 10_000,  # basal.rank.MAX_CANDIDATES (2.5)
 }
+# --stall-s since Engine 3.0: auto (its default) or off; before, a number of seconds or None
+STALL_WORDS = ("auto", "off") if isinstance(DEFAULTS["stall_s"], str) else ()
 CHOICES = {
     "soam": ("auto", *(serve_option("--soam") or ((), None))[0]),
     "long_lane": (serve_option("--long-lane") or (("off",), "off"))[0],
@@ -137,7 +140,8 @@ CHOICES = {
     "vllm_fast_prefill": ("auto", "off"),
     "dtype": ("bfloat16", "float16", "float32"),
     "layout": (None, *LAYOUTS),
-    "mlx_forward": ("mlx-lm", "basal"),
+    "mlx_forward": (serve_option("--mlx-forward") or (("mlx-lm", "basal"), None))[0],  # metal: 3.0, two-way reading
+    "llama_graph": (serve_option("--llama-graph") or (("off",), "off"))[0],
     "mlx_compute": ("auto", "bf16"),
     "reread_combine": ("mean", "second"),
     "global_attn": ("flex", "triton"),
@@ -244,9 +248,10 @@ def _number(key, value):
     return int(value) if integer else float(value)
 
 
-def validate(options: dict | None, default_mode: str | None = None, media=False) -> dict:
+def validate(options: dict | None, default_mode: str | None = None, media=False, variant=None) -> dict:
     """The options merged over DEFAULTS; ValueError names the offending option. A quantisation is checked against the
-    chosen mode, else the model's default mode (or eager for media)."""
+    chosen mode, else the model's default mode (or eager for media). With a variant, what it needs to be read as
+    trained (reading_options) fills the keys the caller did not set; a value that would read it one way is refused."""
     if options is None:
         options = {}
     if not isinstance(options, dict):
@@ -275,9 +280,14 @@ def validate(options: dict | None, default_mode: str | None = None, media=False)
             if not isinstance(value, bool):
                 raise ValueError(f"load option {key} must be true or false")
         elif key in NUMBERS:
-            value = None if value is None and DEFAULTS[key] is None else _number(key, value)
-            if key in LIMIT_DEFAULTS and value != DEFAULTS[key] and not serve_option("--" + key.replace("_", "-")):
-                raise ValueError(f"load option {key} is not available in the installed Engine")
+            if key == "stall_s" and value is None:  # the Engine's own default: off before 3.0, auto since
+                value = DEFAULTS[key]
+            elif key == "stall_s" and value in STALL_WORDS:
+                pass  # --stall-s auto | off (3.0)
+            else:
+                value = None if value is None and DEFAULTS[key] is None else _number(key, value)
+                if key in LIMIT_DEFAULTS and value != DEFAULTS[key] and not serve_option("--" + key.replace("_", "-")):
+                    raise ValueError(f"load option {key} is not available in the installed Engine")
         elif key == "revision":
             value = (value.strip() or None) if isinstance(value, str) else value
             if value is not None and (
@@ -335,6 +345,12 @@ def validate(options: dict | None, default_mode: str | None = None, media=False)
             validate_quant(effective_mode, out["quant"])
         except SystemExit as exc:  # basal-serve's own message
             raise ValueError(str(exc)) from None
+    if variant is not None:
+        reading = reading_options(variant, effective_mode)
+        for key, needed in reading.items():
+            if key in options and options[key] != needed:  # named, never replaced: it reads the model one way
+                raise ValueError(f"load option {key}: {OPTION_TEMPLATES[TWO_WAY_READING[key]]}")
+        out.update({k: v for k, v in reading.items() if k not in options})
     return out
 
 
@@ -491,6 +507,9 @@ def available_modes(v, hw, assessment) -> list[dict]:
         for mode in MODE_ORDER:
             if mode not in ("eager", "mps", "mlx", "mlx-q8", "fast"):
                 reasons[mode] = ATTACHED_MODE_REASON
+    if v.two_way:
+        for mode in MODE_ORDER:
+            reasons[mode] = reasons[mode] or two_way_unavailable(v, mode)
     return [
         {
             "mode": m,
@@ -578,8 +597,15 @@ OPTION_TEMPLATES = {
     "reason_fla": "the CUDA graph engine runs Qwen3.5's Gated DeltaNet layers with flash-linear-attention: pip install flash-linear-attention (or serve with --mode eager)",
     "reason_long_lane": "--long-lane is not available for Qwen3.5 (Gated DeltaNet) models",
     "reason_gdn_quant": "--mode {quant} is not available for Qwen3.5 (Gated DeltaNet) models: the CUDA graph engine serves them in bf16 (--mode fast); --mode vllm runs their FP8 checkpoints",
+    "reason_gdn_quant_fp8": "--mode {quant} is not available for Qwen3.5 (Gated DeltaNet) models: the CUDA graph engine serves them in bf16 (--mode fast) or FP8 (--mode fp8); --mode vllm runs their FP8 checkpoints",
     "adapter_engine": "LoRA adapters at load need basal engine 2.5.0 or newer",
     "option_engine": "needs basal engine 2.5.0 or newer",
+    "option_engine_3": "needs basal engine 3.0 or newer",
+    "two_way_llama": "a two-way Llama model is read as trained by --mode fast with --llama-graph on (NVIDIA GPU) or the MLX Metal forward (Apple Silicon)",
+    "two_way_gemma": "a two-way Gemma 4 model is read as trained by --mode eager, fast or fast-nocompile only",
+    "two_way_forward": "a two-way Llama model is read as trained with --mlx-forward metal; --mlx-forward mlx-lm or basal reads it one way",
+    "two_way_graph": "a two-way Llama model is read as trained with --llama-graph on; --llama-graph off reads it one way",
+    "two_way_prefix": "a two-way Llama model is read as trained with --template-prefix off; a template prefix reads it one way",
 }
 RECURRENT_REASON = OPTION_TEMPLATES["reason_recurrent"]
 MLX_RECURRENT_REASON = OPTION_TEMPLATES["reason_mlx_recurrent"]
@@ -653,15 +679,20 @@ ENGINE_FLAGS = {
         "long_lane_gdn",
         "rank_max_candidates",
         "adapter",
+        "llama_graph",
     )
 }
+# the flags Engine 3.0 added
+ENGINE_3_FLAGS = frozenset({"llama_graph"})
 
 
 def unavailable_options() -> dict[str, str]:
     """Why each engine-gated load option cannot be used here ({}: every one is available), keyed by option: the
     installed basal-serve does not declare its flag (engine.serve_flags); the adapter also needs basal.adapter."""
     unavailable = {
-        key: OPTION_TEMPLATES["option_engine"] for key, flag in ENGINE_FLAGS.items() if flag not in serve_flags()
+        key: OPTION_TEMPLATES["option_engine_3" if key in ENGINE_3_FLAGS else "option_engine"]
+        for key, flag in ENGINE_FLAGS.items()
+        if flag not in serve_flags()
     }
     if not feature("adapter"):
         unavailable["adapter"] = OPTION_TEMPLATES["adapter_engine"]
@@ -685,6 +716,36 @@ def int8_unavailable(v, hw):
     if hw.platform != "cuda" or (hw.cuda_capability or (0, 0)) < (8, 0) or "rocm" in hw.engines:
         return OPTION_TEMPLATES["mode_int8_hardware"]
     return None
+
+
+def two_way_unavailable(v, mode):
+    """Why --mode cannot read a two-way variant as trained here, None when it can: only the engine's own Gemma 4
+    forward (eager, fast, fast-nocompile), LlamaGraph (fast, fast-nocompile, fp8; --llama-graph on) and the MLX
+    Metal forward read two ways (basal/server.py two_way_refused)."""
+    llama = v.family == "basal-3.0"
+    if mode in (("mlx", "fast", "fast-nocompile") if llama else ("eager", "fast", "fast-nocompile")):
+        return None
+    return OPTION_TEMPLATES["two_way_llama" if llama else "two_way_gemma"]
+
+
+TWO_WAY_READING = {  # the option that would read a two-way Llama model one way, and the message that refuses it
+    "mlx_forward": "two_way_forward",
+    "llama_graph": "two_way_graph",
+    "template_prefix": "two_way_prefix",
+}
+
+
+def reading_options(v, mode):
+    """What a variant needs beyond basal-serve's defaults to be read as trained in this mode: a two-way model is
+    read two ways only by the MLX Metal forward and, when it is a Llama model, by the CUDA graph engine with
+    --llama-graph on and no template prefix (its model card)."""
+    if not getattr(v, "two_way", False) or mode not in MODES:  # a duck-typed variant (tests) has no two_way
+        return {}
+    if mode == "mlx":
+        return {"mlx_forward": "metal"} if feature("two_way") else {}
+    if MODES[mode][0] == "graph" and v.family == "basal-3.0" and "on" in CHOICES["llama_graph"]:
+        return {"llama_graph": "on", "template_prefix": "off"}
+    return {}
 
 
 def check_combination(v, hw, options, default_mode, media=False):

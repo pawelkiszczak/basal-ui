@@ -60,8 +60,11 @@ jobs:
         with:
           enable-cache: true
       - run: uv sync --group dev --extra mcp --python ${{ matrix.python }}
-      # the dev group installs the pinned release; install the matrix release over it (a no-op reinstall for the pin)
-      - run: uv pip install --reinstall-package basal "basal @ https://github.com/rkinas/basal/archive/refs/tags/${{ matrix.engine }}.tar.gz"
+      # Only the matrix release stays installed: Engine 2.x (basal) and 3.x (basal-engine) share the basal/ package, so
+      # the pinned one is removed first (a release archive names its own package)
+      - run: |
+          uv pip uninstall basal basal-engine basal-sdk
+          uv pip install "https://github.com/rkinas/basal/archive/refs/tags/${{ matrix.engine }}.tar.gz"
       - run: uv run --no-sync ruff check .
       - run: uv run --no-sync ruff format --check .
       - run: uv run --no-sync pytest -q --ignore=tests/e2e --junitxml=unit.xml

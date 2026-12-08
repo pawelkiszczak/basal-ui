@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import unquote
 
 import pytest
@@ -32,7 +33,7 @@ def test_a_supported_release_runs_as_is(monkeypatch):
     }
 
 
-@pytest.mark.parametrize("version", ["2.9.0", "2.4.0", "not-a-version"])
+@pytest.mark.parametrize("version", ["3.1.0", "2.4.0", "not-a-version"])
 def test_an_engine_outside_the_range_is_refused_unless_unchecked(monkeypatch, version):
     fake_engine(monkeypatch, version)
     monkeypatch.delenv(engine.UNCHECKED_ENV, raising=False)
@@ -56,6 +57,39 @@ def test_a_missing_engine_or_the_unrelated_pypi_basal_names_the_install(monkeypa
     real = importlib.util.find_spec
     monkeypatch.setattr(engine.importlib.util, "find_spec", lambda name: None if name == "basal.server" else real(name))
     with pytest.raises(SystemExit, match=re.escape(engine.ENGINE_URL)):
+        engine.check()
+
+
+def installed_packages(monkeypatch, **packages):
+    """importlib.metadata.distribution that knows only these Engine packages: name -> (version, direct_url.json)."""
+    real = importlib.metadata.distribution
+
+    def lookup(name):
+        if name not in engine.ENGINE_DISTRIBUTIONS:
+            return real(name)
+        if name not in packages:
+            raise importlib.metadata.PackageNotFoundError(name)
+        version, direct = packages[name]
+        return SimpleNamespace(metadata={"Name": name}, version=version, read_text=lambda file: direct)
+
+    monkeypatch.setattr(engine.importlib.metadata, "distribution", lookup)
+
+
+def test_the_engine_package_is_found_under_either_name(monkeypatch):
+    """Engine 3.x is published as basal-engine (also from a package index, without direct_url.json), 2.x as basal."""
+    installed_packages(monkeypatch, **{"basal-engine": ("3.0.3", None)})
+    assert engine.distribution().version == "3.0.3" and engine.installed()[1] is None
+    branch = json.dumps({"vcs_info": {"commit_id": "a" * 40}})
+    installed_packages(monkeypatch, **{"basal-engine": ("3.0.3", branch)})
+    assert engine.installed()[1] == "a" * 40
+    installed_packages(monkeypatch)
+    assert engine.distribution() is None  # a source checkout on sys.path
+
+
+def test_two_engine_packages_are_refused_with_the_removal(monkeypatch):
+    """basal and basal-engine hold the same basal/ files: neither can be trusted over the other."""
+    installed_packages(monkeypatch, basal=("2.8.0", None), **{"basal-engine": ("3.0.3", None)})
+    with pytest.raises(SystemExit, match="two Engine packages are installed.*uv pip uninstall basal basal-engine"):
         engine.check()
 
 
@@ -94,13 +128,16 @@ def test_serve_option_reads_parser_declaration(monkeypatch, choices, default):
 def test_every_pin_names_the_tested_release():
     """basal_ui/engine.py holds the engine release; uv's source, the install lines and CI must name the same one
     (bumping it: CONTRIBUTING.md, "Bumping the engine")."""
-    assert engine.TESTED_RELEASES == ("2.4.1", "2.5.0", "2.5.1", "2.6.0", "2.8.0")
-    assert engine.SUPPORTED_RANGE == ">=2.4.1,<2.9"
+    assert engine.TESTED_RELEASES == ("2.4.1", "2.5.0", "2.5.1", "2.6.0", "2.8.0", "3.0.3")
+    assert engine.SUPPORTED_RANGE == ">=2.4.1,<3.1"
     assert engine.PINNED_RELEASE in engine.SUPPORTED
     lock = (ROOT / "uv.lock").read_text()
-    assert f'name = "basal"\nversion = "{engine.PINNED_RELEASE}"\nsource = {{ url = "{engine.ENGINE_URL}" }}' in lock
-    source = re.search(r'^basal = \{ url = "([^"]+)"', (ROOT / "pyproject.toml").read_text(), re.M).group(1)
-    assert source == engine.ENGINE_URL, "pyproject.toml [tool.uv.sources] basal names another release"
+    assert (
+        f'name = "basal-engine"\nversion = "{engine.PINNED_RELEASE}"\nsource = {{ url = "{engine.ENGINE_URL}" }}'
+        in lock
+    )
+    source = re.search(r'^basal-engine = \{ url = "([^"]+)"', (ROOT / "pyproject.toml").read_text(), re.M).group(1)
+    assert source == engine.ENGINE_URL, "pyproject.toml [tool.uv.sources] basal-engine names another release"
     for doc in ("README.md", "docs/E2E.md", "CONTRIBUTING.md"):
         text = unquote((ROOT / doc).read_text())
         tag_pattern = r"archive/refs/tags/v(\S+?)\.tar\.gz"
