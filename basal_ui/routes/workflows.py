@@ -7,6 +7,7 @@ import time
 from functools import partial
 from importlib import import_module
 from pathlib import Path
+from typing import cast
 
 import anyio
 from fastapi import APIRouter, Body, HTTPException, Request
@@ -123,8 +124,9 @@ def create_router(context: AppContext):
         active = None
         local_dir = None
         with fleet.lock:
-            runner = fleet.runners.get(variant.id)
-            if isinstance(runner, Runner) and runner.status()["state"] == "ready":
+            # Catalog variants identify native runners, not Comparison or Cascade entries in the shared fleet.
+            runner = cast(Runner | None, fleet.runners.get(variant.id))
+            if runner is not None and runner.status()["state"] == "ready":
                 with runner.lock:
                     if runner.state == "ready" and runner.loaded_path:
                         local_dir = Path(runner.loaded_path)

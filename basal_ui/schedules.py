@@ -529,7 +529,7 @@ class Schedules:
                         # Keep other scans serialized while schedule edits remain available during snapshot I/O.
                         self.lock.release()
                         try:
-                            job = self.start_batch(spec, path, output, signature, runner, row)
+                            job = self.start_batch(spec, path, output, input_signature, runner, row)
                         finally:
                             self.lock.acquire()
                         if job is None:

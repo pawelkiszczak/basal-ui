@@ -393,9 +393,8 @@ def run_batch(
                     summary = run_tool(job, "run", args)
                 else:
                     if preset:
-                        from basal import presets as preset_module
-
-                        build_questions = preset_module.__dict__["questions"]
+                        # Engine 3.x dynamically re-exports the same preset callable as supported 2.x.
+                        from basal.presets import questions as build_questions  # ty: ignore[missing-module-member]
 
                     with tempfile.TemporaryDirectory(prefix="basal-ui-batch-") as directory:
                         clean_input = Path(directory) / "input.jsonl"
