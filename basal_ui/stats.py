@@ -98,13 +98,16 @@ def _reset_generations(data):
     if not isinstance(generations, dict):
         generations = {}
         data["reset_generation"] = generations
-    if type(generations.get("*")) is not int or generations["*"] < 0:
+    overall = generations.get("*")
+    if type(overall) is not int or overall < 0:
         generations["*"] = 0
-    if not isinstance(generations.get("models"), dict):
-        generations["models"] = {}
-    for model_id, generation in tuple(generations["models"].items()):
+    models = generations.get("models")
+    if not isinstance(models, dict):
+        models = {}
+        generations["models"] = models
+    for model_id, generation in tuple(models.items()):
         if type(generation) is not int or generation < 0:
-            generations["models"][model_id] = 0
+            models[model_id] = 0
     return generations
 
 

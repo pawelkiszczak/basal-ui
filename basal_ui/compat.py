@@ -324,7 +324,7 @@ def decision_response(result, spec, values):
                     raise ValueError("choice is not in the request")
                 chosen = choices[ans["choice"]]
             else:
-                chosen = max(probs, key=lambda p: p["probability"])["value"]
+                chosen = max(probs or [], key=lambda p: p["probability"])["value"]
             answers.append(
                 {"type": typ, "name": name, "choice": chosen, "probabilities": probs, "confidence": ans["confidence"]}
             )

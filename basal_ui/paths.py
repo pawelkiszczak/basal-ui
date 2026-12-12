@@ -62,7 +62,8 @@ def row_shape(item, preset=None):
         return None, "row must contain state"
     questions = item.get("questions")
     if preset and "questions" not in item and "question" not in item:
-        from basal.presets import questions as preset_questions
+        # Engine 3.x dynamically re-exports this callable; import the current module, including injected providers.
+        from basal.presets import questions as preset_questions  # ty: ignore[missing-module-member]
 
         if not isinstance(item["state"], str):
             return None, "state must be a string"

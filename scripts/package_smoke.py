@@ -134,20 +134,23 @@ def _wait_for_app(process, port):
             with urllib.request.urlopen(f"{url}/api/status", timeout=2) as response:
                 if response.status != 200 or not isinstance(json.load(response), dict):
                     raise RuntimeError("/api/status did not return a JSON object")
-            for path in (
-                "/",
-                "/static/app.js",
-                "/static/app.css",
-                "/static/vendor/basecoat-1.1.0.min.css",
-                "/static/fonts/manrope.ttf",
-            ):
+            paths = ["/", *(f"/{name}" for name in PACKAGE_FILES if name.startswith("static/"))]
+            for path in paths:
                 with urllib.request.urlopen(f"{url}{path}", timeout=5) as response:
                     body = response.read()
                     if response.status != 200 or not body:
                         raise RuntimeError(f"packaged asset failed: {path}")
                     if path == "/" and b"<html" not in body.lower():
                         raise RuntimeError("/ did not return the browser HTML page")
+                    if path == "/":
+                        for asset in re.findall(
+                            r"<(?:script|link)\b[^>]*(?:src|href)=['\"]([^'\"]+)", body.decode(), re.I
+                        ):
+                            if asset not in paths:
+                                paths.append(asset)
             return
+        except urllib.error.HTTPError as error:
+            raise RuntimeError(f"packaged app request failed: {error.url} ({error.code})") from error
         except (urllib.error.URLError, TimeoutError, ConnectionError):
             time.sleep(0.25)
     raise RuntimeError("basal-ui did not become ready within 60 seconds")
@@ -183,7 +186,24 @@ def smoke(dist):
     uv_cache = _run(["uv", "cache", "dir"], cwd=ROOT, env=os.environ.copy()).stdout.strip()
     if not uv_cache:
         raise RuntimeError("uv did not report its existing package cache directory")
+    imports = {name: _smoke_install(dist / name, uv_cache) for name in artifact_names}
+    return {
+        "version": version,
+        "engine": engine.PINNED_RELEASE,
+        "artifacts": artifact_names,
+        "import": imports[wheel.name],
+        "installs": imports,
+        "checks": [
+            "resources",
+            "wheel-sdist-install",
+            "missing-engine-refusal",
+            "console-help",
+            "loopback-status-html-assets",
+        ],
+    }
 
+
+def _smoke_install(artifact, uv_cache):
     with tempfile.TemporaryDirectory(prefix="basal-ui-package-smoke-") as temporary:
         private = Path(temporary)
         venv = private / "venv"
@@ -213,7 +233,7 @@ def smoke(dist):
         )
         for name in ("home", "config", "cache", "hf", "hf/hub", "hf/transformers", "torch"):
             (private / name).mkdir(parents=True, exist_ok=True)
-        _run(["uv", "pip", "install", "--python", str(python), str(wheel)], cwd=private, env=env)
+        _run(["uv", "pip", "install", "--python", str(python), str(artifact)], cwd=private, env=env)
         origin = _run(
             [str(python), "-I", "-c", "import basal_ui; print(basal_ui.__file__)"], cwd=private, env=env
         ).stdout.strip()
@@ -250,13 +270,7 @@ def smoke(dist):
             _wait_for_app(process, port)
         finally:
             _stop_app(process)
-        return {
-            "version": version,
-            "engine": engine.PINNED_RELEASE,
-            "artifacts": artifact_names,
-            "import": origin,
-            "checks": ["resources", "missing-engine-refusal", "console-help", "loopback-status-html-assets"],
-        }
+        return origin
 
 
 def main(argv=None):

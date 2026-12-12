@@ -123,7 +123,7 @@ def _rss(fleet) -> int | None:
     measurements = [_probe.process_tree_rss(pid, excluded) for pid in roots]
     if any(value is None for value in measurements):
         return None
-    return sum(measurements)
+    return sum(value for value in measurements if value is not None)
 
 
 def observe(fleet=None) -> dict | None:

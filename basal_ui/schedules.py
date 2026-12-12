@@ -270,7 +270,7 @@ class Schedules:
         elif row["errors"]:
             row["error"] = "one or more requests failed"
         self._record(spec, row, checkpoint=not interrupted)
-        if interrupted and retry and spec["id"] in self.pending:
+        if interrupted and isinstance(retry, str) and retry and spec["id"] in self.pending:
             self.pending[spec["id"]]["items"].insert(0, Path(retry))
         self.active = None
         return False
@@ -487,8 +487,8 @@ class Schedules:
                             break
                         queue.pop(0)
                         continue
-                    signature = [stat.st_size, stat.st_mtime_ns]
-                    if self.settings.schedule_state(sid).get("processed", {}).get(str(path)) == signature:
+                    input_signature = [stat.st_size, stat.st_mtime_ns]
+                    if self.settings.schedule_state(sid).get("processed", {}).get(str(path)) == input_signature:
                         if not self._settle_without_run(spec, matched):
                             break
                         queue.pop(0)
@@ -502,8 +502,8 @@ class Schedules:
                         "duration": 0,
                         "file": str(path),
                         "output": str(output),
-                        "size": signature[0],
-                        "mtime": signature[1],
+                        "size": input_signature[0],
+                        "mtime": input_signature[1],
                         "rows": 0,
                         "errors": 0,
                         "_matched": str(matched),
@@ -529,7 +529,7 @@ class Schedules:
                         # Keep other scans serialized while schedule edits remain available during snapshot I/O.
                         self.lock.release()
                         try:
-                            job = self.start_batch(spec, path, output, signature, runner, row)
+                            job = self.start_batch(spec, path, output, input_signature, runner, row)
                         finally:
                             self.lock.acquire()
                         if job is None:

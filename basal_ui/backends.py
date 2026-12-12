@@ -263,7 +263,9 @@ class Manager:
             entries = []
             for key, (name, _packages, modes, docs) in BACKENDS.items():
                 reason = machine_reason(key, hw)
-                check = self.cached.get(key, {"versions": {}, "missing": [], "error": "Refresh to check this backend"})
+                check = (self.cached or {}).get(
+                    key, {"versions": {}, "missing": [], "error": "Refresh to check this backend"}
+                )
                 status = (
                     "unavailable"
                     if reason
@@ -487,7 +489,7 @@ class Manager:
                 )
             memory = fleet._memory()
             needed = assessment.est_memory_bytes
-            freed = sum(s["runner"].est_memory_bytes or 0 for s in snapshots)
+            freed = sum(value for s in snapshots if isinstance((value := s["estimated_memory_bytes"]), int))
             if memory["committed_bytes"] - freed + needed > memory["budget_bytes"] - memory["reserve_bytes"]:
                 raise RuntimeError(
                     "Insufficient memory budget; select idle models to unload or choose a smaller test model"
