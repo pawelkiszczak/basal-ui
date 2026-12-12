@@ -77,8 +77,21 @@ def accessibility_page(tmp_path, monkeypatch, smoke_browser):
                     json={"sources": [{"id": "basal-ui", "state": "running"}], "lines": [], "generation": "test"}
                 ),
             )
+            page.route(
+                "**/api/backends",
+                lambda route: route.fulfill(
+                    json={
+                        "backends": [],
+                        "tests": [],
+                        "environment": {"version": "test", "python": "test"},
+                        "hardware": {"device_name": "Test device"},
+                    }
+                ),
+            )
+            page.route("**/api/addons", lambda route: route.fulfill(json={"environment": {}, "extras": []}))
             page.goto(base + "/#api")
             page.locator("#connectTabs [data-connect]").first.wait_for()
+            page.wait_for_function("() => typeof initialLoading !== 'undefined' && !initialLoading")
             yield page
         finally:
             context.close()
@@ -252,6 +265,7 @@ def test_mcp_checkbox_toggle_keeps_node_and_clears_name_clash(accessibility_page
 def test_backend_status_updates_keep_disclosures_and_focused_actions(accessibility_page):
     page = accessibility_page
     page.evaluate("showView('backends')")
+    page.wait_for_function("() => !document.querySelector('#refreshBackends').disabled")
     page.evaluate("""() => {
       ensureAddonSection();
       addonInventoryMarkup = null;
@@ -295,8 +309,6 @@ def test_element_box_selection_and_deletion_keep_focus_and_pressed_state(accessi
 def test_choice_editor_repeated_enter_keeps_moving_the_option(accessibility_page):
     page = accessibility_page
     page.evaluate("showView('playground')")
-    # the boot loads (settings, models, examples, status, serve) re-render the Playground: let them finish first
-    page.wait_for_function("() => typeof initialLoading !== 'undefined' && !initialLoading")
     page.evaluate(
         """() => {
           // No model is loaded in this harness: every status poll would disable the Playground form again.
