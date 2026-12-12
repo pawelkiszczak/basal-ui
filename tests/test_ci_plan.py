@@ -46,7 +46,7 @@ def test_release_matrix_preserves_every_supported_engine_platform_and_python():
 
 def test_successful_stage_push_can_qualify_an_identical_tree():
     run = _run()
-    assert ci_plan.reusable_run([run], REPO, COMMIT, TREE) == run["html_url"]
+    assert ci_plan.reusable_run([run], REPO, COMMIT, TREE) == run
 
 
 @pytest.mark.parametrize(
@@ -88,3 +88,16 @@ def test_newer_receipt_without_tree_identity_revokes_an_older_success():
     old = _run()
     newer = _run(run_attempt=2, head_commit={}, updated_at="2026-12-12T01:00:00Z")
     assert ci_plan.reusable_run([newer, old], REPO, COMMIT, TREE) is None
+
+
+@pytest.mark.parametrize("exhaustive", [False, True])
+def test_application_suite_runs_once_without_dropping_compatibility_cells(exhaustive):
+    cells = ci_plan.matrix(ci_plan.tested_releases(), exhaustive)["include"]
+    full = [cell for cell in cells if cell["suite"] == "full"]
+    assert full == [{"os": "ubuntu-latest", "python": "3.13", "engine": ci_plan.tested_releases()[-1], "suite": "full"}]
+    assert all(cell["suite"] == "compatibility" for cell in cells if cell not in full)
+
+
+def test_unknown_suite_cannot_silently_run_a_smaller_test_set():
+    with pytest.raises(ValueError, match="unknown CI suite"):
+        ci_plan.test_arguments("misspelled")

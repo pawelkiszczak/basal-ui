@@ -6,9 +6,10 @@ This release adds model orchestration, scheduled inference, and new ways to buil
 
 ## Release validation
 
-- Validate PRs with a representative compatibility matrix, production Python type checking, and model-free Chromium checks; keep exhaustive Engine coverage for release candidates and reuse it only for identical, successfully tested stage trees.
-- Independently install and start both wheel and source packages outside the checkout, checking their pages and bundled assets.
-- Require exact-commit CPU, MLX and CUDA qualification receipts before publication. Full real-model/browser suites retain skipped-path reasons; missing feature coverage, a newer failed qualification or an open release-blocking issue prevents publication.
+- Run the full application suite once per CI workflow and explicit Engine/host compatibility contracts in the remaining matrix cells, preserving the release cross-product.
+- Reuse a Chromium process with fresh per-test contexts and shorten fake-server shutdown waits without sharing mutable test state.
+- Qualify wheel and source packages once, bind their bytes to the accepted source and Engine, and reuse the exact bundle through an identical-tree promotion and publication.
+- Separate shared release checks from mandatory exact-commit CPU, MLX and CUDA proof; authenticate the common receipt and preserve skipped-path reasons, newer-failure precedence and release blockers.
 - Include the API route modules in the wheel and source distribution so installed copies can start.
 - Wait for the current Decision or Batch result in browser qualification, and drain timed-out jobs before later tests use the shared app.
 - Run the full-context truncation check in FP32 on CPU with BF16 weights, keeping the same context and History checks.

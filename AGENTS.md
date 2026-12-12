@@ -52,6 +52,7 @@ make typecheck               # ty over production Python; Python 3.10 compatibil
 make browser-smoke           # model-free Chromium checks; needs e2e extra and installed Chromium
 make format                  # ruff format .
 make test                    # unit tests with a coverage report, excludes tests/e2e
+make compatibility           # Engine/CLI and platform contracts repeated in the compatibility matrix
 make test ARGS='tests/test_ui_gateway.py::test_name -x'
 make e2e                     # BASAL_E2E=1, real models + Chromium (docs/E2E.md)
 make engine REF=v2.4.1       # switch Engine: v* tag → upstream archive; branch/SHA → fork
@@ -126,5 +127,5 @@ After `make engine`, running `make install` restores the pinned Engine.
 - **E2E** (`tests/e2e/`, marker `e2e`): skipped unless `BASAL_E2E=1`. Uses real models, real `basal-serve`, and Chromium. Configure with `BASAL_E2E_MODEL`, `BASAL_E2E_SECOND_MODEL`, `BASAL_E2E_BF16_MODEL`, `BASAL_E2E_MLX_MODEL`, `BASAL_E2E_PICO_MODEL`, `BASAL_E2E_MODELS_DIR`, `BASAL_E2E_LOAD_TIMEOUT`, `BASAL_E2E_DOWNLOAD=1`. Behavior that needs specific hardware or a real browser belongs here and must skip with a reason when the hardware is missing (ADR 0002).
   - Setup: `uv sync --group dev --extra mcp --extra e2e && uv run --no-sync playwright install chromium`.
   - For setup, exercised regressions and dated hardware/skip evidence, use `docs/E2E.md`; a green unit-only CI run is not the real-model gate.
-- **CI:** representative PR compatibility; exhaustive supported Engine/OS/Python release coverage, with explicit identical-stage-tree reuse. Ruff, ty, clean wheel/sdist smoke and model-free Chromium checks run independently. Real-model/hardware E2E remains a separate release qualification.
+- **CI:** one full application suite; explicit compatibility targets in `scripts/ci_plan.py` across the selected Engine/OS/Python cells. Model-free browser tests share only a Chromium process, not contexts or app state. `release-package` binds qualified distribution bytes to source/Engine identity; publication never rebuilds. See `CONTRIBUTING.md` before changing common/hardware receipt or artifact-reuse rules.
 - **PR checklist** (`.github/PULL_REQUEST_TEMPLATE.md`): one topic; changelog bullet; Engine-range impact; screenshots for visible changes; lint, typecheck, unit, browser and hardware E2E evidence as applicable.

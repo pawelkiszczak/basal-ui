@@ -7,10 +7,9 @@ import pytest
 sync_api = pytest.importorskip("playwright.sync_api")
 
 
-def test_toasts(ui):
-    with sync_api.sync_playwright() as playwright:
-        browser = playwright.chromium.launch()
-        context = browser.new_context(viewport={"width": 1440, "height": 900})
+def test_toasts(ui, smoke_browser):
+    context = smoke_browser.new_context(viewport={"width": 1440, "height": 900})
+    try:
         page = context.new_page()
         page.clock.install()
         page.goto(ui.url)
@@ -64,22 +63,23 @@ def test_toasts(ui):
         page.route("**/api/status", lambda route: route.fulfill(status=503, json={"detail": "Synthetic failure"}))
         page.evaluate("refreshStatus()")
         sync_api.expect(error).to_have_count(1)
-
+    finally:
         context.close()
-        context = browser.new_context()
+
+    context = smoke_browser.new_context()
+    try:
         page = context.new_page()
         page.add_init_script("localStorage.setItem('basal-ui.lang', 'pl')")
         page.goto(ui.url)
         page.evaluate("toast('Błąd testowy', 'error')")
         assert page.get_by_role("button", name="Odrzuć").count() == 1
+    finally:
         context.close()
-        browser.close()
 
 
-def test_failed_load_toast_is_visible(ui):
-    with sync_api.sync_playwright() as playwright:
-        browser = playwright.chromium.launch()
-        context = browser.new_context(viewport={"width": 1440, "height": 900}, device_scale_factor=2)
+def test_failed_load_toast_is_visible(ui, smoke_browser):
+    context = smoke_browser.new_context(viewport={"width": 1440, "height": 900}, device_scale_factor=2)
+    try:
         page = context.new_page()
         catalog = {
             "models": [
@@ -136,5 +136,5 @@ def test_failed_load_toast_is_visible(ui):
         button.focus()
         page.keyboard.press("Enter")
         assert error.count() == 0
+    finally:
         context.close()
-        browser.close()

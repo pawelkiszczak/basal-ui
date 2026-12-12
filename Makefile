@@ -6,7 +6,7 @@ REF ?=
 ARGS ?=
 export PYTHON UV REF  # recipes read them as shell variables ("$$UV"), which quotes paths with spaces
 
-.PHONY: help install engine engine-pin lint typecheck format test browser-smoke e2e run screenshots release-gate release-submit release-verify package-smoke
+.PHONY: help install engine engine-pin lint typecheck format test compatibility browser-smoke e2e run screenshots release-common release-gate release-submit release-verify package-smoke
 help:
 	@printf '%s\n' \
 	  'make install    uv sync: the venv with the dev group (engine pinned by [tool.uv.sources]) and the mcp extra' \
@@ -16,9 +16,11 @@ help:
 	  'make typecheck  Check all production Python modules with ty (Python 3.10 compatibility)' \
 	  'make format     Reformat all files with ruff format' \
 	  'make test       Run the unit tests (tests/, not tests/e2e)' \
+	  'make compatibility Run Engine/CLI, host process and filesystem contracts for matrix cells' \
 	  'make e2e        Run the end-to-end gate with real models (BASAL_E2E=1; docs/E2E.md)' \
 	  'make browser-smoke Run model-free Chromium checks (no model downloads)' \
-	  'make release-gate ARGS="--profile mlx --output /tmp/basal-gate" Run full local qualification from a clean checkout' \
+	  'make release-common ARGS="--dist DIR --package-report FILE --manifest FILE --output DIR" Qualify common checks once' \
+	  'make release-gate ARGS="--profile mlx --common-report FILE --output DIR" Qualify hardware-dependent E2E' \
 	  'make release-submit ARGS="--report FILE --repo OWNER/REPO" Publish commit-bound qualification evidence' \
 	  'make release-verify ARGS="--commit SHA --repo OWNER/REPO" Require CI and CPU/MLX/CUDA qualifications' \
 	  'make package-smoke ARGS="--dist /tmp/basal-dist" Build, install and start the clean wheel' \
@@ -55,6 +57,9 @@ format:
 test:
 	"$$UV" run --no-sync pytest -q --ignore=tests/e2e --cov=basal_ui --cov-report=term-missing:skip-covered $(ARGS)
 
+compatibility:
+	"$$UV" run --no-sync python -m scripts.ci_plan --suite compatibility -- $(ARGS)
+
 browser-smoke:
 	BASAL_E2E=1 BASAL_E2E_DOWNLOAD=0 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 "$$UV" run --no-sync pytest -q tests/e2e/test_toasts.py tests/e2e/test_accessibility.py $(ARGS)
 
@@ -66,6 +71,9 @@ run:
 
 screenshots:
 	"$$UV" run --no-sync python scripts/screenshots.py
+
+release-common:
+	eval "set -- $$PYTHON"; "$$@" -m scripts.release_gate common $(ARGS)
 
 release-gate:
 	eval "set -- $$PYTHON"; "$$@" -m scripts.release_gate run $(ARGS)

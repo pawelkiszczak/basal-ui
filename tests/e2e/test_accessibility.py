@@ -14,7 +14,7 @@ sync_api = pytest.importorskip("playwright.sync_api")
 
 
 @pytest.fixture
-def accessibility_page(tmp_path, monkeypatch):
+def accessibility_page(tmp_path, monkeypatch, smoke_browser):
     monkeypatch.setenv("BASAL_UI_CONFIG", str(tmp_path / "settings.json"))
     settings.set_check_updates(False)
     settings.set_auto_load(False)
@@ -38,9 +38,8 @@ def accessibility_page(tmp_path, monkeypatch):
             time.sleep(0.05)
         assert server.started
         base = f"http://127.0.0.1:{sock.getsockname()[1]}"
-        with sync_api.sync_playwright() as playwright:
-            browser = playwright.chromium.launch()
-            context = browser.new_context(viewport={"width": 1280, "height": 900}, service_workers="block")
+        context = smoke_browser.new_context(viewport={"width": 1280, "height": 900}, service_workers="block")
+        try:
             context.route_web_socket("**/*", lambda ws: ws.close())
             context.route(
                 "**/*", lambda route: route.continue_() if route.request.url.startswith(base + "/") else route.abort()
@@ -81,8 +80,8 @@ def accessibility_page(tmp_path, monkeypatch):
             page.goto(base + "/#api")
             page.locator("#connectTabs [data-connect]").first.wait_for()
             yield page
+        finally:
             context.close()
-            browser.close()
     finally:
         server.should_exit = True
         thread.join(20)

@@ -12,6 +12,7 @@ make typecheck               # ty over basal_ui, checked for Python 3.10 compati
 make browser-smoke           # model-free Chromium checks, no model downloads
 make format                  # ruff format
 make test                    # the unit tests (tests/, not tests/e2e)
+make compatibility           # Engine/CLI, host process and filesystem contracts; no full-suite repetition
 make e2e                     # BASAL_E2E=1: real models on real hardware; docs/E2E.md
 make run                     # start basal-ui
 make screenshots             # refresh docs/images (see "Screenshots")
@@ -70,14 +71,21 @@ A fix made on `stage` (found while testing a release candidate) goes back with a
 
 Release CI (`.github/workflows/release-ci.yml`) runs on PRs into `dev`, `stage` and `main`, and after pushes to
 `stage` and `main`. PRs use four representative Ubuntu/macOS × Python 3.10/3.13 × oldest/pinned Engine cells.
-Stage pushes test the full supported cross-product. A main push reuses the latest successful stage push only when
-the current stage and main Git trees match exactly; a changed tree, missing run, pending run or newer failed rerun
-runs the exhaustive matrix instead. The run summary links reused evidence. Main still runs its own quality,
-browser and package jobs and reports an exact-commit `ci-ok`; hardware qualifications are never implicitly reused.
-Ruff and ty run once per workflow, not per matrix cell. CI baseline installs use `uv sync --locked`; intentional
-Engine overlays then use `--no-sync`. Model-free Chromium checks and clean wheel/sdist startup checks are required.
-`ci-ok` aggregates these jobs; branch protection must require that check. Workflow edits alone do not configure it.
-Publication additionally requires exact-commit hardware qualifications, as described in [Releasing](#releasing).
+Stage pushes cover the full supported cross-product. In either matrix, only Ubuntu/Python 3.13/pinned Engine
+runs the complete application suite; the other cells run `make compatibility`. Its explicit targets in
+`scripts/ci_plan.py` cover Engine capabilities/parsers, actual CLI requests/resume/cancellation, native subprocesses,
+gateway/MCP, Backend/add-on checks and host process/filesystem behavior. Pure application cases remain in the full
+suite; no assertions are removed. A renamed compatibility target fails collection instead of silently shrinking coverage.
+
+A main push reuses a successful stage push only when their Git trees match and no newer failed/pending stage run
+supersedes it. It reuses both compatibility results and the exact `release-package` artifact bundle; changed source
+or unavailable evidence runs the matrix and package qualification normally. Main still runs its own quality and
+browser checks and reports an exact-commit `ci-ok`; hardware qualifications are never implicitly reused.
+Ruff and ty run once per workflow. Baseline installs use `uv sync --locked`; intentional Engine overlays use
+`--no-sync`. Packaging orchestration uses only `packaging`, not another full development/Engine installation.
+Each newly built wheel and sdist is independently installed outside the checkout and started with the pinned Engine.
+The bundle includes both distributions, the smoke report and a source/version/Engine-bound SHA-256 manifest.
+`ci-ok` aggregates all required jobs and remains required by branch protection.
 
 | GitHub branch protection | `dev` | `stage` | `main` |
 |---|---|---|---|
@@ -152,13 +160,16 @@ Package publication requires a matching tag on `main` and approval of the `pypi`
    on CPU, MLX and CUDA machines using the commands below. Record models, revisions, results and skips.
    Return any fixes made on `stage` to `dev` through a pull request.
 3. After `make release-verify` passes for that `stage` commit, merge the pull request `stage` → `main`.
-4. Wait for release CI and qualify the exact merged `main` commit again. A merge SHA is a different commit:
-   earlier evidence is not silently reused. Tag `v<version>` on `main` and push the tag only after verification.
-   Before building or publishing, `publish.yml` checks CI, all three hardware receipts, release-blocking issues,
-   the matching project version and the nonempty `# <version>` changelog section.
-5. Review the build and approve the waiting `pypi` deployment in GitHub Actions. After approval, the pipeline
-   rechecks qualifications so a newer failure or release blocker prevents the upload. It then publishes to PyPI
-   using trusted publishing and creates the GitHub release with the validated notes and the same built artifacts.
+4. Wait for release CI and qualify the exact merged `main` commit on each hardware profile. A previously submitted
+   common report can be referenced only when its repository, Engine and complete source tree still match; a merge
+   does not implicitly transfer hardware proof. Tag `v<version>` only after verification.
+   `publish.yml` checks CI, common and hardware receipts, release blockers, version and release notes, then downloads
+   the qualified CI bundle. It verifies both the common receipt's manifest digest and the actual distribution bytes;
+   it does not rebuild or repeat package smoke tests.
+5. Approve the waiting `pypi` deployment. Qualifications and artifact bytes are rechecked after approval so a newer
+   failure, changed accepted manifest or release blocker prevents upload. PyPI and GitHub Releases receive the same
+   qualified files. Missing/expired artifacts fail closed: restore qualification rather than publishing a rebuild
+   that was never accepted.
 
 PEP 440 prereleases (including `rc`, alpha, beta and development releases) are marked as GitHub prereleases and
 explicitly excluded from Latest. Stable releases retain GitHub's automatic Latest selection. The GitHub release
@@ -166,30 +177,38 @@ command requires the remote tag to exist; it will not silently create one.
 
 ### Local qualification and publication gates
 
-No self-hosted runner or cloud service is required. Prepare the Engine extras, Chromium and cached models using
-[the E2E guide](docs/E2E.md). Each qualification requires a clean checkout, the pinned nonexperimental Engine and
-an output directory outside the checkout. It runs full lint, unit, real-model/browser E2E and package checks;
-filtered pytest runs are not qualification evidence. The separate required CI quality job also checks production
-typing. Package smoke builds once, then independently installs the wheel and sdist outside the checkout, verifies
-import origin, and starts each installed app with the pinned Engine to request its HTML and bundled/referenced assets.
-Authenticate the GitHub CLI with repository write access before submitting receipts; verification only reads GitHub.
+Prepare Engine extras, Chromium and cached models using [the E2E guide](docs/E2E.md). Qualification requires a clean
+checkout, the pinned nonexperimental Engine and output directories outside the checkout. Obtain the `release-package`
+artifact from the accepted release CI run and unpack it to `/tmp/release-package`. Keep its `dist/`,
+`package-smoke.json` and `release-manifest.json` together.
+
+Run common qualification once: lint, format, ty, the full unit suite and the model-free toast/accessibility browser
+cases. It verifies the already-qualified distribution bundle rather than rebuilding it. Then copy the common report
+to each hardware host. Hardware qualification runs the remaining real-model E2E cases only; it does not repeat
+lint, unit tests, the model-free browser files or packaging.
 
 ```bash
-make release-gate ARGS='--profile mlx --output /tmp/basal-gate-mlx'
+make release-common ARGS='--dist /tmp/release-package/dist --package-report /tmp/release-package/package-smoke.json --manifest /tmp/release-package/release-manifest.json --output /tmp/basal-common'
+make release-submit ARGS='--report /tmp/basal-common/report.json --repo pawelkiszczak/basal-ui'
+make release-gate ARGS='--profile mlx --common-report /tmp/basal-common/report.json --output /tmp/basal-gate-mlx'
 make release-submit ARGS='--report /tmp/basal-gate-mlx/report.json --repo pawelkiszczak/basal-ui'
 make release-verify ARGS='--commit COMMIT_SHA --repo pawelkiszczak/basal-ui --branch stage'
 ```
 
-Repeat qualification and submission on real CPU and CUDA machines with their matching `--profile`.
-The native proof must exercise that profile's actual device, a real model revision and a Decision, and confirm
-child cleanup. An unavailable device fails its qualification; it is not simulated. Local runs do not mutate
-GitHub until you submit their reports. Submit failed results too so a previous success is superseded.
+Repeat only hardware qualification/submission for CPU and CUDA. Native proof still exercises a real device, model
+revision and Decision and confirms child cleanup. Missing hardware is not simulated. Commands do not download models.
+Filtered/partial collections cannot qualify a release; all skipped cases retain their reasons.
 
-Submission creates an authenticated commit comment and a `release/e2e/cpu`, `release/e2e/mlx` or
-`release/e2e/cuda` status. These are trusted operator attestations, not proof supplied by an untrusted machine.
-Publication requires the latest successful status and matching receipt for every profile, plus successful
-`release-ci` for the exact commit on the requested release branch. An older green status cannot override a
-newer failure.
+Submission uses authenticated commit comments and `release/common` or `release/e2e/{cpu,mlx,cuda}` statuses.
+These are trusted operator attestations. Every hardware receipt names the same canonical common-receipt digest.
+Verification checks common source commit/tree, repository, Engine, artifact manifest, creator binding, and the latest
+status for every receipt. A newer failed/pending common or hardware status overrides an older success.
+Common proof may cross an identical-tree merge; native proofs remain bound to the exact target commit.
+
+Receipt schema 2 replaces the previous bundled format for this source version. Generate and submit common proof
+first; old receipt formats cannot authorize this new release tree. Reverting the tooling restores the old procedure,
+but never reinterpret a new receipt as old-format proof. Submission does not happen until explicitly requested, and
+failed results should be submitted too so stale successes cannot authorize publication.
 
 Every collected E2E case must pass on at least one required profile. Skips retain their IDs and reasons and never
 count as passes. Only the documented conditional calibration/Thinking/fast-exit cases can remain uncovered with
