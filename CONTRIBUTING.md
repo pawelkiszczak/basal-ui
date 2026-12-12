@@ -8,6 +8,8 @@ make engine-pin              # the pinned engine release (basal_ui/engine.py PIN
 make engine REF=v2.4.2       # later: another release tag
 make engine REF=feat/engine-adapter-upstream   # or any ref of the fork pawelkiszczak/basal
 make lint                    # ruff check + ruff format --check
+make typecheck               # ty over basal_ui, checked for Python 3.10 compatibility
+make browser-smoke           # model-free Chromium checks, no model downloads
 make format                  # ruff format
 make test                    # the unit tests (tests/, not tests/e2e)
 make e2e                     # BASAL_E2E=1: real models on real hardware; docs/E2E.md
@@ -26,6 +28,11 @@ share the `basal/` files, so `make engine` removes both names first. An Engine o
 - Python: 120 columns; Ruff (`F,I,B,UP,SIM`, `[tool.ruff.lint]` in `pyproject.toml`) and `ruff format`; run
   `make lint` / `make format`. `uv run --no-sync pre-commit install` (optional; CI runs the same checks). Follow the
   surrounding code: docstrings that say what a function returns and why, no speculative abstractions.
+- Python typing: `make typecheck` runs the locked development `ty` over all of `basal_ui` (including route modules).
+  `[tool.ty]` in `pyproject.toml` targets Python 3.10. Tests and maintenance scripts are outside this initial scope;
+  no production modules are excluded. Prefer concrete collaborator types and local narrowing over broad `Any`,
+  casts or suppressed rules. Optional Backend imports and dynamic third-party interfaces may use narrowly explained
+  suppressions. Ruff remains the linter/formatter; ty does not replace it.
 - Frontend: plain JavaScript and CSS in `basal_ui/static/` (no build step). Every UI string is English in the code and
   passed through `t()` / `tp()`; its Polish translation goes into `basal_ui/static/i18n.js`.
   `tests/test_ui_i18n.py` fails on a string without one.
@@ -36,6 +43,9 @@ share the `basal/` files, so `make engine` removes both names first. An Engine o
 - **Unit tests** (`make test`, `tests/test_*.py`): every route and behaviour with stubbed `basal-serve` children; fast,
   no models, run on every CI job. Add one for each behaviour a user or API client can observe: answers, refusals,
   boundaries, state transitions.
+- **Model-free browser smoke** (`make browser-smoke`): existing toast and accessibility checks in Chromium, including
+  page scripts, keyboard interaction, focus retention and translated dismissal. It runs on PRs without model weights.
+  Install Chromium with `uv run --no-sync playwright install chromium` after syncing `--extra e2e`.
 - **End-to-end gate** (`make e2e`, `tests/e2e/`, [docs/E2E.md](docs/E2E.md)): a real basal-ui, real models, the pages in
   Chromium. Add to it when the behaviour depends on a real engine or a real browser; a test that needs hardware the
   machine lacks skips with the reason.
@@ -58,11 +68,15 @@ it is not release acceptance on `stage` or validation of other hardware.
 A fix made on `stage` (found while testing a release candidate) goes back with a pull request `stage` → `dev`, so
 `dev` never loses it.
 
-Release CI (`.github/workflows/release-ci.yml`) runs on pull requests into `dev`, `stage` and `main`, and after
-pushes to `stage` and `main`. Ruff and unit tests cover Ubuntu/macOS, Python 3.10/3.13 and every tested Engine
-release. A clean-package job builds and installs the wheel, checks bundled assets and exercises the console and
-loopback app. `ci-ok` covers all of these jobs. Keep it required in branch protection when activating the gates;
-repository settings are not changed by a workflow edit.
+Release CI (`.github/workflows/release-ci.yml`) runs on PRs into `dev`, `stage` and `main`, and after pushes to
+`stage` and `main`. PRs use four representative Ubuntu/macOS × Python 3.10/3.13 × oldest/pinned Engine cells.
+Stage pushes test the full supported cross-product. A main push reuses the latest successful stage push only when
+the current stage and main Git trees match exactly; a changed tree, missing run, pending run or newer failed rerun
+runs the exhaustive matrix instead. The run summary links reused evidence. Main still runs its own quality,
+browser and package jobs and reports an exact-commit `ci-ok`; hardware qualifications are never implicitly reused.
+Ruff and ty run once per workflow, not per matrix cell. CI baseline installs use `uv sync --locked`; intentional
+Engine overlays then use `--no-sync`. Model-free Chromium checks and clean wheel/sdist startup checks are required.
+`ci-ok` aggregates these jobs; branch protection must require that check. Workflow edits alone do not configure it.
 Publication additionally requires exact-commit hardware qualifications, as described in [Releasing](#releasing).
 
 | GitHub branch protection | `dev` | `stage` | `main` |
@@ -72,6 +86,14 @@ Publication additionally requires exact-commit hardware qualifications, as descr
 | force pushes and deletion | refused | refused | refused |
 
 No review approval is required: the project has one maintainer, who cannot approve their own pull requests.
+All three branches require GitHub Actions' `ci-ok` with an up-to-date branch. Existing administrator bypass on `dev`
+is retained; `stage` and `main` enforce protection for administrators too.
+
+The unsupported upstream-main compatibility check runs weekly and on manual dispatch. It does not block release;
+failures report whether baseline setup, upstream installation or unit tests failed, without repeating comments for
+the same upstream commit and failing stage. Grouped Dependabot updates use the regular PR gate.
+
+Keep `stage`: it is the frozen, independently hardware-qualified candidate, not an additional deployment service.
 
 ## Pull requests
 
@@ -147,7 +169,9 @@ command requires the remote tag to exist; it will not silently create one.
 No self-hosted runner or cloud service is required. Prepare the Engine extras, Chromium and cached models using
 [the E2E guide](docs/E2E.md). Each qualification requires a clean checkout, the pinned nonexperimental Engine and
 an output directory outside the checkout. It runs full lint, unit, real-model/browser E2E and package checks;
-filtered pytest runs are not qualification evidence.
+filtered pytest runs are not qualification evidence. The separate required CI quality job also checks production
+typing. Package smoke builds once, then independently installs the wheel and sdist outside the checkout, verifies
+import origin, and starts each installed app with the pinned Engine to request its HTML and bundled/referenced assets.
 Authenticate the GitHub CLI with repository write access before submitting receipts; verification only reads GitHub.
 
 ```bash

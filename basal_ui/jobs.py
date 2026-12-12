@@ -10,6 +10,7 @@ import time
 import uuid
 from collections import deque
 from pathlib import Path
+from typing import cast
 
 import httpx
 
@@ -280,8 +281,9 @@ class Jobs:
             if not job.thread_started.wait(max(0.0, deadline - time.monotonic())):
                 left.append(job.kind)
                 continue
-            job.thread.join(max(0.0, deadline - time.monotonic()))
-            if job.thread.is_alive():
+            thread = cast(threading.Thread, job.thread)  # published before the job is visible
+            thread.join(max(0.0, deadline - time.monotonic()))
+            if thread.is_alive():
                 left.append(job.kind)
         return left
 

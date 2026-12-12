@@ -1,12 +1,15 @@
 name: nightly
 on:
   schedule:
-    - cron: "0 4 * * *"
+    - cron: "0 4 * * 1"
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: upstream-compatibility
+  cancel-in-progress: true
 
 jobs:
   nightly:
@@ -15,30 +18,39 @@ jobs:
       issues: write
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    continue-on-error: true  # upstream main may break; the issue below tracks it
+    continue-on-error: true  # Unsupported upstream main is an early warning, not a release gate.
     env:
       BASAL_UI_ENGINE_UNCHECKED: "1"
-      UV_PYTHON_PREFERENCE: only-managed  # see release-ci.yml
+      UV_PYTHON_PREFERENCE: only-managed
+      GH_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
-      - run: uv sync --group dev --extra mcp
-      # only upstream main stays installed: Engine 2.x (basal) and 3.x (basal-engine) share the basal/ package
-      - run: |
+      - id: baseline
+        run: uv sync --locked --group dev --extra mcp --python 3.13
+      - id: upstream
+        run: |
+          revision=$(git ls-remote https://github.com/rkinas/basal refs/heads/main | cut -f1)
+          test -n "$revision"
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
           uv pip uninstall basal basal-engine basal-sdk
-          uv pip install "git+https://github.com/rkinas/basal@main"
-      - run: uv run --no-sync ruff check .
-      - run: uv run --no-sync pytest -q --ignore=tests/e2e
-      - name: Track the failure in an issue
+          uv pip install "git+https://github.com/rkinas/basal@$revision"
+      - id: tests
+        run: uv run --no-sync pytest -q --ignore=tests/e2e
+      - name: Track a changed failure without repeating comments
         if: failure()
         env:
           GH_TOKEN: ${{ github.token }}
+          REVISION: ${{ steps.upstream.outputs.revision }}
+          FAILED_STAGE: ${{ steps.tests.outcome == 'failure' && 'unit tests' || steps.upstream.outcome == 'failure' && 'upstream installation' || 'baseline setup' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          title="nightly: upstream main breaks basal-ui"
-          body="The nightly run against upstream main failed: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}."
+          title="nightly: upstream compatibility check failed"
+          marker="<!-- upstream-check:$GITHUB_SHA:$FAILED_STAGE:${REVISION:-unknown} -->"
+          body=$(printf '%s\n\nFailed stage: **%s**\nUpstream commit: %s\nRun: %s\n' "$marker" "$FAILED_STAGE" "${REVISION:-unknown}" "$RUN_URL")
           number=$(gh issue list --state open --search "in:title \"$title\"" --json number --jq '.[0].number // empty')
-          if [ -n "$number" ]; then
-            gh issue comment "$number" --body "$body"
-          else
+          if [ -z "$number" ]; then
             gh issue create --title "$title" --body "$body"
+          elif ! gh issue view "$number" --json body,comments --jq '.body, .comments[].body' | grep -F -- "$marker" > /dev/null; then
+            gh issue comment "$number" --body "$body"
           fi

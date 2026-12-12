@@ -6,16 +6,18 @@ REF ?=
 ARGS ?=
 export PYTHON UV REF  # recipes read them as shell variables ("$$UV"), which quotes paths with spaces
 
-.PHONY: help install engine engine-pin lint format test e2e run screenshots release-gate release-submit release-verify package-smoke
+.PHONY: help install engine engine-pin lint typecheck format test browser-smoke e2e run screenshots release-gate release-submit release-verify package-smoke
 help:
 	@printf '%s\n' \
 	  'make install    uv sync: the venv with the dev group (engine pinned by [tool.uv.sources]) and the mcp extra' \
 	  'make engine     Switch the installed engine: REF=<release tag> installs the tag archive, REF=<branch|sha> the fork ref' \
 	  'make engine-pin Print the engine release basal-ui pins (basal_ui/engine.py PINNED_RELEASE)' \
 	  'make lint       Run ruff check and ruff format --check on all files' \
+	  'make typecheck  Check all production Python modules with ty (Python 3.10 compatibility)' \
 	  'make format     Reformat all files with ruff format' \
 	  'make test       Run the unit tests (tests/, not tests/e2e)' \
 	  'make e2e        Run the end-to-end gate with real models (BASAL_E2E=1; docs/E2E.md)' \
+	  'make browser-smoke Run model-free Chromium checks (no model downloads)' \
 	  'make release-gate ARGS="--profile mlx --output /tmp/basal-gate" Run full local qualification from a clean checkout' \
 	  'make release-submit ARGS="--report FILE --repo OWNER/REPO" Publish commit-bound qualification evidence' \
 	  'make release-verify ARGS="--commit SHA --repo OWNER/REPO" Require CI and CPU/MLX/CUDA qualifications' \
@@ -44,11 +46,17 @@ engine-pin:
 lint:
 	"$$UV" run --no-sync ruff check . && "$$UV" run --no-sync ruff format --check .
 
+typecheck:
+	"$$UV" run --no-sync ty check basal_ui
+
 format:
 	"$$UV" run --no-sync ruff format .
 
 test:
 	"$$UV" run --no-sync pytest -q --ignore=tests/e2e --cov=basal_ui --cov-report=term-missing:skip-covered $(ARGS)
+
+browser-smoke:
+	BASAL_E2E=1 BASAL_E2E_DOWNLOAD=0 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 "$$UV" run --no-sync pytest -q tests/e2e/test_toasts.py tests/e2e/test_accessibility.py $(ARGS)
 
 e2e:
 	BASAL_E2E=1 "$$UV" run --no-sync pytest tests/e2e $(ARGS)

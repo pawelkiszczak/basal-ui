@@ -504,7 +504,7 @@ def run_calibration(
     fleet,
     assessment,
     local_dir,
-    input_path,
+    input_path: str | Path,
     out_path,
     targets=TARGETS,
     options=None,
@@ -600,11 +600,11 @@ def run_calibration(
                 else:
                     header["baseline"] = None
                 projected_rows = Path(temporary) / "input.rows.jsonl"
-                with Path(input_path).open("rb") as source, projected_rows.open("wb") as target:
-                    if json.loads(source.readline()) != advanced["rows_header"]:
+                with open(input_path, "rb") as rows_source, projected_rows.open("wb") as target:
+                    if json.loads(rows_source.readline()) != advanced["rows_header"]:
                         raise ValueError("saved rows header changed before refit")
                     target.write((json.dumps(header) + "\n").encode())
-                    for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                    for chunk in iter(lambda: rows_source.read(1024 * 1024), b""):
                         job.check()
                         target.write(chunk)
                 row_argv = [str(projected_rows), *common]

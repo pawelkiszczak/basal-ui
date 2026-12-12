@@ -49,7 +49,9 @@ jobs:
         run: |
           tag="${GITHUB_REF_NAME#v}"
           awk -v v="$tag" '$0=="# "v{p=1;next} /^# /{p=0} p' docs/WHATS_NEW.md > notes.md
-          [ -s notes.md ] && grep -q '[^[:space:]]' notes.md || { echo "docs/WHATS_NEW.md has no '# $tag' section"; exit 1; }
+          if [ ! -s notes.md ] || ! grep -q '[^[:space:]]' notes.md; then
+            echo "docs/WHATS_NEW.md has no '# $tag' section"; exit 1
+          fi
       - name: Verify exact-commit release qualifications
         env:
           GH_TOKEN: ${{ github.token }}
@@ -58,17 +60,8 @@ jobs:
             --commit "$GITHUB_SHA" --repo "$GITHUB_REPOSITORY" --branch main
       - name: Build and smoke-test the clean package
         run: |
-          uv run --no-project --python 3.13 --with 'packaging>=23' python scripts/package_smoke.py \
+          uv run --no-project --python 3.13 --with 'packaging>=23' python -m scripts.package_smoke \
             --dist dist --report package-smoke.json
-      - name: Check wheel package data and smoke-install the source distribution
-        run: |
-          uv run --no-project --python 3.13 python scripts/check_package_data.py dist/*.whl
-          smoke="$(mktemp -d)"
-          trap 'rm -rf "$smoke"' EXIT
-          uv venv --python 3.13 "$smoke/venv"
-          uv pip install --python "$smoke/venv/bin/python" dist/*.tar.gz
-          cd "$smoke"
-          "$smoke/venv/bin/python" -I "$GITHUB_WORKSPACE/scripts/check_package_data.py" --installed
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: dist

@@ -48,6 +48,8 @@ Run `make install` first. Every other target uses `uv run --no-sync`, so it does
 make install                 # uv sync --group dev --extra mcp (pins Engine via [tool.uv.sources])
 make run ARGS='--help'       # $PYTHON -m basal_ui (PYTHON defaults to `uv run --no-sync python`)
 make lint                    # ruff check . && ruff format --check .
+make typecheck               # ty over production Python; Python 3.10 compatibility
+make browser-smoke           # model-free Chromium checks; needs e2e extra and installed Chromium
 make format                  # ruff format .
 make test                    # unit tests with a coverage report, excludes tests/e2e
 make test ARGS='tests/test_ui_gateway.py::test_name -x'
@@ -61,7 +63,7 @@ After `make engine`, running `make install` restores the pinned Engine.
 
 ## Code Conventions & Common Patterns
 
-- **Python:** 3.10+, 120-column lines. Ruff lints `F,I,B,UP,SIM` (`B008` ignored for FastAPI `Body(...)`) and `ruff format` is the formatter; `make lint` checks both, `make format` applies the formatter. No type checker is configured. Avoid speculative abstractions (`CONTRIBUTING.md`).
+- **Python:** 3.10+, 120-column lines. Ruff lints `F,I,B,UP,SIM` (`B008` ignored for FastAPI `Body(...)`) and formats code. `make typecheck` runs ty over production Python; typing scope and suppression policy are in `CONTRIBUTING.md`, "Code style". Avoid speculative abstractions.
 - **Data shapes:** API, config, and records are plain dicts. Catalog and model structures are `dataclass`es. Pydantic is not the domain model.
 - **Errors:** raise `ValueError`/`RuntimeError` internally and convert them to HTTP errors at route boundaries. Job failures go into job state and logs. Server error text stays in English. Errors the UI must explain also carry a **message code** that the frontend translates.
 - **Persistence:** settings live in `~/.config/basal-ui/settings.json`, overridable with `BASAL_UI_CONFIG`. History (JSONL) and stats (JSON, periodic flush, cross-process merge) share the settings thread/OS file lock. Replacements are atomic; History normally appends and only rotates/clears by replacement. Change in-memory History only after persistence succeeds. Stats record/reset share the cross-process lock so post-reset Decisions survive. API-key files store digests and are owner-only; match their configured filename stem literally. Reuse `storage.locked`, `storage.write_private`, and `storage.sibling`.
@@ -101,7 +103,7 @@ After `make engine`, running `make install` restores the pinned Engine.
 - The shared helper is used by loaded-model rows and MCP tool rows; it moves keyed nodes with `insertBefore`, updating existing contents only when markup changed and preserving action buttons and checkbox state/focus.
 - Dashboard keeps its richer keyed renderer, and Backends its shape-aware patcher, because both update stable child DOM and disclosures. Choice editor keeps its row-index focus restoration; Scheduled Batch defers list redraw while focus is inside the list and restores action focus after updates.
 - `pyproject.toml`: deps, extras (`mcp`, `e2e`), `dev` group, pytest/ruff/uv config (CPU-only torch index on Linux).
-- `.github/workflows/release-ci.yml`: Engine/OS/Python matrix after merges to `stage` and `main`. Read its `ci-ok` result before promoting or tagging. See `CONTRIBUTING.md` for release and publishing steps. Pin Actions by commit SHA. Dependabot updates the pins.
+- `.github/workflows/release-ci.yml`: required `ci-ok` for PRs and merged release heads. Matrix selection and verified stage-tree reuse live in `scripts/ci_plan.py`. See `CONTRIBUTING.md` before changing release gates or branch protection. Pin Actions by commit SHA; Dependabot updates the pins.
 - Branches: feature PRs target `dev`. Promote via `dev` → `stage` → `main`. Return release-candidate fixes via `stage` → `dev`.
 
 ## Runtime/Tooling Preferences
@@ -124,5 +126,5 @@ After `make engine`, running `make install` restores the pinned Engine.
 - **E2E** (`tests/e2e/`, marker `e2e`): skipped unless `BASAL_E2E=1`. Uses real models, real `basal-serve`, and Chromium. Configure with `BASAL_E2E_MODEL`, `BASAL_E2E_SECOND_MODEL`, `BASAL_E2E_BF16_MODEL`, `BASAL_E2E_MLX_MODEL`, `BASAL_E2E_PICO_MODEL`, `BASAL_E2E_MODELS_DIR`, `BASAL_E2E_LOAD_TIMEOUT`, `BASAL_E2E_DOWNLOAD=1`. Behavior that needs specific hardware or a real browser belongs here and must skip with a reason when the hardware is missing (ADR 0002).
   - Setup: `uv sync --group dev --extra mcp --extra e2e && uv run --no-sync playwright install chromium`.
   - For setup, exercised regressions and dated hardware/skip evidence, use `docs/E2E.md`; a green unit-only CI run is not the real-model gate.
-- **CI** runs Ubuntu/macOS × Python 3.10/3.13 × each `TESTED_RELEASES` entry, executing `ruff check .`, `ruff format --check .` and the unit tests. E2E is not run in CI.
-- **PR checklist** (`.github/PULL_REQUEST_TEMPLATE.md`): one topic per PR; a `docs/WHATS_NEW.md` bullet; Engine-range impact; refreshed screenshots for visible UI changes; lint, test, and E2E results.
+- **CI:** representative PR compatibility; exhaustive supported Engine/OS/Python release coverage, with explicit identical-stage-tree reuse. Ruff, ty, clean wheel/sdist smoke and model-free Chromium checks run independently. Real-model/hardware E2E remains a separate release qualification.
+- **PR checklist** (`.github/PULL_REQUEST_TEMPLATE.md`): one topic; changelog bullet; Engine-range impact; screenshots for visible changes; lint, typecheck, unit, browser and hardware E2E evidence as applicable.

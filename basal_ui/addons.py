@@ -152,7 +152,11 @@ def _environment():
 def _installed_constraints():
     lines = []
     for dist in importlib.metadata.distributions():
-        name, version = dist.metadata.get("Name"), dist.version
+        try:
+            name = dist.metadata["Name"]
+        except KeyError:
+            name = None
+        version = dist.version
         if name and version:
             lines.append(f"{canonicalize_name(name)}=={version}")
     return "\n".join(sorted(set(lines))) + "\n"

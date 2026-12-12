@@ -5,6 +5,7 @@ import os
 import tempfile
 import time
 from functools import partial
+from importlib import import_module
 from pathlib import Path
 
 import anyio
@@ -15,6 +16,7 @@ from .. import catalog, engine
 from .. import options as load_options
 from ..errors import CodedError
 from ..fetch import FetchError
+from ..fleet import Runner
 from ._shared import check_attached_calibration as shared_check_attached_calibration
 from ._shared import find_variant as shared_find_variant
 from ._shared import prepare as shared_prepare
@@ -122,7 +124,7 @@ def create_router(context: AppContext):
         local_dir = None
         with fleet.lock:
             runner = fleet.runners.get(variant.id)
-            if runner is not None and runner.status()["state"] == "ready":
+            if isinstance(runner, Runner) and runner.status()["state"] == "ready":
                 with runner.lock:
                     if runner.state == "ready" and runner.loaded_path:
                         local_dir = Path(runner.loaded_path)
@@ -249,33 +251,38 @@ def create_router(context: AppContext):
     def question_sets():
         if not engine.feature("presets"):
             raise HTTPException(503, "Question sets are unavailable in this Engine.")
-        from basal import presets
-
+        presets = import_module("basal.presets")
+        # Engine 3.x dynamically re-exports the same preset API as supported 2.x releases.
+        preset_data = presets.PRESETS  # ty: ignore[missing-attribute]
+        questions = presets.questions  # ty: ignore[missing-attribute]
+        names = presets.names  # ty: ignore[missing-attribute]
         return [
             {
                 "name": name,
-                "languages": list(presets.PRESETS[name]),
-                "question_count": len(presets.questions(name, lang="en")),
+                "languages": list(preset_data[name]),
+                "question_count": len(questions(name, lang="en")),
             }
-            for name in presets.names()
+            for name in names()
         ]
 
     @app.post("/api/question-sets/{name}")
     def question_set(name: str, body: dict = Body(...)):
         if not engine.feature("presets"):
             raise HTTPException(503, "Question sets are unavailable in this Engine.")
-        from basal import presets
-
-        if name not in presets.names():
+        presets = import_module("basal.presets")
+        # Engine 3.x dynamically re-exports these preset callables.
+        names = presets.names  # ty: ignore[missing-attribute]
+        questions = presets.questions  # ty: ignore[missing-attribute]
+        if name not in names():
             raise HTTPException(404, "Unknown question set.")
         lang, state, max_error = body.get("lang", "auto"), body.get("state", ""), body.get("max_error")
         if lang not in ("auto", "pl", "en") or not isinstance(state, str):
-            raise HTTPException(400, "lang must be auto, pl or en and state must be a string.")
+            raise HTTPException(400, "lang must be one of auto, pl, en and state must be a string.")
         if max_error is not None and (
             isinstance(max_error, bool) or not isinstance(max_error, (int, float)) or not 0 < max_error < 1
         ):
             raise HTTPException(400, "max_error must be a number between 0 and 1 (exclusive).")
-        return presets.questions(name, lang=None if lang == "auto" else lang, state=state, max_error=max_error)
+        return questions(name, lang=None if lang == "auto" else lang, state=state, max_error=max_error)
 
     @app.get("/api/examples")
     def get_examples():
@@ -587,7 +594,7 @@ def create_router(context: AppContext):
         label = f"{variant.id} on {source.name}" + (" (engine in process: task questions)" if in_process else "")
         reserve = not from_rows
         engine_args = None
-        if in_process and not from_rows:
+        if in_process and not from_rows and local_dir is not None and assessment.mode is not None:
             engine_args = calibration.engine_flags(
                 catalog.serve_args(variant, local_dir, assessment.mode, platform=hw().platform)
                 + load_options.args(options, assessment.mode)
@@ -749,8 +756,7 @@ def create_router(context: AppContext):
                 "reason_code": "batch_presets_unavailable",
                 "version": engine.status()["version"],
             }
-        from basal.presets import names
-
+        names = import_module("basal.presets").names  # ty: ignore[missing-attribute] -- Dynamic Engine export.
         return {"available": True, "presets": names(), "langs": ["auto", "pl", "en"]}
 
     @app.get("/api/batch/capabilities")
@@ -769,8 +775,7 @@ def create_router(context: AppContext):
         if preset is not None:
             if not engine.feature("presets"):
                 raise CodedError(400, "batch_presets_unavailable", "Batch presets need Engine 2.5")
-            from basal.presets import names
-
+            names = import_module("basal.presets").names  # ty: ignore[missing-attribute] -- Dynamic Engine export.
             if not isinstance(preset, str) or preset not in names():
                 raise CodedError(
                     400,
@@ -878,8 +883,7 @@ def create_router(context: AppContext):
         if comparison:
             for n, item in items:
                 if preset and "questions" not in item and "question" not in item:
-                    from basal.presets import questions
-
+                    questions = import_module("basal.presets").questions  # ty: ignore[missing-attribute] -- Dynamic Engine export.
                     item["questions"] = questions(preset, None if lang == "auto" else lang, item["state"])
                 error = batch.validate_comparison_item(item, runner, early_exit)
                 if error:

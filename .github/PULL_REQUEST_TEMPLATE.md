@@ -12,6 +12,8 @@
 ### Tests run
 
 - [ ] `make lint`
+- [ ] `make typecheck`
+- [ ] `make browser-smoke` (model-free Chromium)
 - [ ] `make test`
 - [ ] `make e2e` (`BASAL_E2E=1`, docs/E2E.md) — hardware and pass/skip counts:
 

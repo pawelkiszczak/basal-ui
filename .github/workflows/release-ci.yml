@@ -1,5 +1,4 @@
 name: release-ci
-# Validate pull requests before promotion and the exact merged release heads.
 on:
   push:
     branches: [stage, main]
@@ -13,60 +12,58 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # Managed builds avoid python.org framework loopback timeouts on macOS.
+  UV_PYTHON_PREFERENCE: only-managed
+
 jobs:
   releases:
-    # the engine matrix: every release in basal_ui/engine.py TESTED_RELEASES, as its tag
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
     outputs:
-      engines: ${{ steps.read.outputs.engines }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      reused: ${{ steps.plan.outputs.reused }}
+      pinned: ${{ steps.plan.outputs.pinned }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - id: read
-        run: |
-          python3 - >> "$GITHUB_OUTPUT" <<'EOF'
-          import ast
-          import json
-          import pathlib
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/ci_plan.py
 
-          source = pathlib.Path("basal_ui/engine.py").read_text()
-          module = ast.parse(source)
-          releases = next(
-              ast.literal_eval(node.value)
-              for node in module.body
-              if isinstance(node, ast.Assign)
-              and any(isinstance(target, ast.Name) and target.id == "TESTED_RELEASES" for target in node.targets)
-          )
-          print("engines=" + json.dumps(["v" + release for release in releases]))
-          EOF
-
-  ci:
-    needs: releases
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-        python: ["3.10", "3.13"]
-        engine: ${{ fromJSON(needs.releases.outputs.engines) }}
-    env:
-      # macOS runners' python.org 3.13 framework build times out on loopback connections to the test's child
-      # servers; uv's own builds do not (Linux CPU torch comes from [tool.uv.sources] in pyproject.toml)
-      UV_PYTHON_PREFERENCE: only-managed
+  quality:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
         with:
           enable-cache: true
-      - run: uv sync --group dev --extra mcp --python ${{ matrix.python }}
-      # Only the matrix release stays installed: Engine 2.x (basal) and 3.x (basal-engine) share the basal/ package, so
-      # the pinned one is removed first (a release archive names its own package)
-      - run: |
+      - run: uv sync --locked --group dev --extra mcp --python 3.13
+      - run: make lint typecheck
+
+  ci:
+    needs: releases
+    if: needs.releases.outputs.reused != 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.releases.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+        with:
+          enable-cache: true
+      - run: uv sync --locked --group dev --extra mcp --python ${{ matrix.python }}
+      # Engine 2.x and 3.x share basal/: remove all distributions before an intentional overlay.
+      - if: matrix.engine != needs.releases.outputs.pinned
+        run: |
           uv pip uninstall basal basal-engine basal-sdk
           uv pip install "https://github.com/rkinas/basal/archive/refs/tags/${{ matrix.engine }}.tar.gz"
-      - run: uv run --no-sync ruff check .
-      - run: uv run --no-sync ruff format --check .
       - run: uv run --no-sync pytest -q --ignore=tests/e2e --junitxml=unit.xml
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: always()
@@ -75,17 +72,36 @@ jobs:
           path: unit.xml
           if-no-files-found: warn
 
-  package:
+  browser:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-    env:
-      UV_PYTHON_PREFERENCE: only-managed
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
         with:
           enable-cache: true
-      - run: uv sync --group dev --extra mcp --python 3.13
+      - run: uv sync --locked --group dev --extra mcp --extra e2e --python 3.13
+      - run: uv run --no-sync playwright install --with-deps chromium
+      - run: mkdir -p "$BASAL_E2E_MODELS_DIR" && make browser-smoke ARGS='--junitxml=browser.xml'
+        env:
+          HF_HOME: ${{ runner.temp }}/browser-hf
+          BASAL_E2E_MODELS_DIR: ${{ runner.temp }}/browser-models
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: always()
+        with:
+          name: browser-smoke
+          path: browser.xml
+          if-no-files-found: warn
+
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
+        with:
+          enable-cache: true
+      - run: uv sync --locked --group dev --extra mcp --python 3.13
       - run: uv run --no-sync python scripts/package_smoke.py --dist dist --report package-smoke.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: always()
@@ -95,12 +111,21 @@ jobs:
           if-no-files-found: warn
 
   ci-ok:
-    # One promotion check covers lint, the compatibility matrix and the clean wheel.
-    needs: [releases, ci, package]
+    # Branch protection requires this one aggregate; skipped/failed required jobs cannot pass it.
+    needs: [releases, quality, ci, browser, package]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    env:
+      PLAN: ${{ needs.releases.result }}
+      QUALITY: ${{ needs.quality.result }}
+      UNIT: ${{ needs.ci.result }}
+      REUSED: ${{ needs.releases.outputs.reused }}
+      BROWSER: ${{ needs.browser.result }}
+      PACKAGE: ${{ needs.package.result }}
     steps:
       - run: |
-          [ "${{ needs.releases.result }}" = success ] && [ "${{ needs.ci.result }}" = success ] && [ "${{ needs.package.result }}" = success ] || {
-            echo "releases: ${{ needs.releases.result }}, ci: ${{ needs.ci.result }}, package: ${{ needs.package.result }}"; exit 1; }
+          if [ "$PLAN" != success ] || [ "$QUALITY" != success ] || [ "$BROWSER" != success ] || [ "$PACKAGE" != success ]; then
+            echo "Required job failed: plan=$PLAN quality=$QUALITY browser=$BROWSER package=$PACKAGE"; exit 1
+          fi
+          [ "$UNIT" = success ] || { [ "$UNIT" = skipped ] && [ "$REUSED" = true ]; }

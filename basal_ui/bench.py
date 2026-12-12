@@ -257,12 +257,13 @@ def loadtest_params(params, kind, early_exit_levels) -> dict:
         _int(p, key, 1)
     _int(p, "questions_per_request", 1, 5)
     _int(p, "seed", 0)
-    _int(p, "determinism", 0)
-    if kind == "determinism" and p["determinism"] < 1:
+    determinism = _int(p, "determinism", 0)
+    if kind == "determinism" and determinism < 1:
         p["determinism"] = 50
     if kind == "loadtest":
         p["determinism"] = 0
-    if p["synthetic"] is not None:
+    synthetic = p["synthetic"]
+    if synthetic is not None:
         _int(p, "synthetic", 50)
     if isinstance(p["long_frac"], bool) or not isinstance(p["long_frac"], (int, float)) or not 0 <= p["long_frac"] <= 1:
         raise ValueError("long_frac must be between 0 and 1")

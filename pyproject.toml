@@ -53,6 +53,7 @@ dev = [
     "torch",
     "pytest",
     "ruff>=0.17",
+    "ty>=1.4.0",
     "pre-commit>=4.6.2",
     "pytest-cov>=7.1.0",
 ]  # basal-engine: the newest engine release in the supported range
@@ -91,3 +92,6 @@ ignore = ["B008"]  # FastAPI's Body(...) / Query(...) defaults
 
 [tool.ruff.lint.isort]
 known-first-party = ["basal_ui", "tests"]
+
+[tool.ty.environment]
+python-version = "3.10"

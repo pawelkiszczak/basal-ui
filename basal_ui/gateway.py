@@ -9,6 +9,7 @@ import socket
 import threading
 import time
 from contextlib import AsyncExitStack, asynccontextmanager
+from typing import cast
 
 import httpx
 
@@ -331,7 +332,8 @@ class Gateway:
 
         with self.lock:
             if self.server is not None:
-                if self.thread.is_alive():
+                thread = cast(threading.Thread, self.thread)  # paired with server under this lock
+                if thread.is_alive():
                     return self.status()
                 self.server = self.thread = self.snapshot = self.keys = None  # exited after a timed-out stop
             config = self.settings_mod.serve_settings()
@@ -392,6 +394,7 @@ class Gateway:
             server, thread = self.server, self.thread
             if server is None:
                 return True
+            thread = cast(threading.Thread, thread)  # paired with server under this lock
             server.should_exit = True
             thread.join(timeout=5)
             if thread.is_alive():  # a long decision keeps the old server alive: the port is not free yet

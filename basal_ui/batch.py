@@ -123,7 +123,7 @@ def comparison_proxy(fleet, runner, model_id, source="batch", endpoint="/api/bat
     """Forward Comparison or scheduled Decisions through the runner leased by the Batch job."""
 
     class Handler(BaseHTTPRequestHandler):
-        def log_message(self, *args):
+        def log_message(self, format, *args):
             pass
 
         def send_error(self, code, message=None, explain=None):
@@ -219,13 +219,13 @@ def comparison_proxy(fleet, runner, model_id, source="batch", endpoint="/api/bat
                     with contextlib.suppress(OSError):
                         connection.shutdown(socket.SHUT_RDWR)
 
-        def process_request(self, connection, address):
-            timer = threading.Timer(PREFLIGHT_TIMEOUT_S, self.abort_pending, args=(connection,))
+        def process_request(self, request, client_address):
+            timer = threading.Timer(PREFLIGHT_TIMEOUT_S, self.abort_pending, args=(request,))
             timer.daemon = True
             with self.pending_lock:
-                self.pending[connection] = timer
+                self.pending[request] = timer
             timer.start()
-            super().process_request(connection, address)
+            super().process_request(request, client_address)
 
         def begin_inference(self, connection):
             with self.pending_lock:
@@ -237,15 +237,15 @@ def comparison_proxy(fleet, runner, model_id, source="batch", endpoint="/api/bat
                 timer.cancel()
                 return True
 
-        def finish_request(self, connection, address):
+        def finish_request(self, request, client_address):
             try:
-                super().finish_request(connection, address)
+                super().finish_request(request, client_address)
             finally:
                 with self.pending_lock:
-                    timer = self.pending.pop(connection, None)
+                    timer = self.pending.pop(request, None)
                     if timer is not None:
                         timer.cancel()
-                    self.delivering.discard(connection)
+                    self.delivering.discard(request)
 
         def begin_delivery(self, connection):
             with self.pending_lock:
@@ -393,7 +393,9 @@ def run_batch(
                     summary = run_tool(job, "run", args)
                 else:
                     if preset:
-                        from basal.presets import questions as build_questions
+                        from basal import presets as preset_module
+
+                        build_questions = preset_module.__dict__["questions"]
 
                     with tempfile.TemporaryDirectory(prefix="basal-ui-batch-") as directory:
                         clean_input = Path(directory) / "input.jsonl"

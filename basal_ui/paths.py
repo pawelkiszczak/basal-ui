@@ -62,7 +62,9 @@ def row_shape(item, preset=None):
         return None, "row must contain state"
     questions = item.get("questions")
     if preset and "questions" not in item and "question" not in item:
-        from basal.presets import questions as preset_questions
+        from basal import presets as preset_module
+
+        preset_questions = preset_module.__dict__["questions"]
 
         if not isinstance(item["state"], str):
             return None, "state must be a string"

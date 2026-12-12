@@ -1,6 +1,7 @@
 """The decisions basal-ui answered (playground, API, MCP) with their requests and responses, newest kept: a JSONL file
 <settings stem>.history.jsonl next to the settings file (0600; media bytes are replaced by their size)."""
 
+import builtins
 import contextlib
 import json
 import os
@@ -327,7 +328,7 @@ class History:
             self._refresh()
             return next((r for r in self.records if r["id"] == record_id), None)
 
-    def models(self) -> "list[str]":  # `list` here is the method above
+    def models(self) -> "builtins.list[str]":  # `list` here is the method above
         with self.lock:
             self._refresh()
             return sorted({r["model"] for r in self.records if isinstance(r.get("model"), str)})

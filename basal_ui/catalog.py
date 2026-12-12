@@ -7,6 +7,7 @@ reports whether this machine can serve it and whether it fits the memory budget;
 import json
 import re
 import sys
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import lru_cache
@@ -115,8 +116,8 @@ def message_fields(text: str | None, prefix: str) -> tuple[str | None, dict | No
 
 
 def _suggestion(slot: str, model_id: str, code: str, *, reasons: list[str], **params) -> dict:
-    text, code, params = _coded(code, **params)
-    return {"slot": slot, "id": model_id, "why": text, "why_code": code, "why_params": params, "reasons": reasons}
+    text, why_code, params = _coded(code, **params)
+    return {"slot": slot, "id": model_id, "why": text, "why_code": why_code, "why_params": params, "reasons": reasons}
 
 
 def _suggestion_reasons(slot: str, item: "Assessment", *, preferred_format_selected: bool | None = None) -> list[str]:
@@ -326,16 +327,17 @@ def quantisation(v: Variant, basal_json: dict | None, config: dict | None) -> di
 
 def _variants(
     repo: str,
-    files: dict[str, int | None],
+    files: Mapping[str, int | None],
     author: str = "Remek",
     base_repo: str | None = None,
     base_revision: str | None = None,
     cache_revision: str | None = None,
 ) -> list[Variant]:
     """The variants of one repository from its file names and sizes."""
-    family, tier, port = parse_repo(repo)
+    parsed = parse_repo(repo)
+    assert parsed is not None
+    family, tier, port = parsed
     weights_only = port == "GGUF" and not any(name in files for name in ("tokenizer.json", "CALIBRATION.json"))
-    base_repo, base_revision = (base_repo, base_revision) if weights_only and base_repo else (None, None)
 
     def make(filename, size):
         return Variant(
@@ -362,7 +364,10 @@ def _variants(
     if port == "GGUF":
         return [make(name, size) for name, size in files.items() if name.lower().endswith(".gguf")]
     sizes = [size for name, size in files.items() if name.endswith(".safetensors") and not _optional(name)]
-    return [make(None, sum(sizes) if sizes and None not in sizes else None)]
+    total = (
+        sum(size for size in sizes if size is not None) if sizes and all(size is not None for size in sizes) else None
+    )
+    return [make(None, total)]
 
 
 EXIT_HEADS = "exit_heads/heads.pt"  # basal-serve --mode fast-exit loads these from the snapshot
@@ -424,7 +429,8 @@ def _cache_variants(cache_dir: Path) -> list[Variant]:
     out = []
     for repo in cache.repos:
         author = repo.repo_id.split("/", 1)[0]
-        if repo.repo_type != "model" or author not in AUTHORS or not parse_repo(repo.repo_id) or not repo.revisions:
+        parsed = parse_repo(repo.repo_id)
+        if repo.repo_type != "model" or author not in AUTHORS or parsed is None or not repo.revisions:
             continue
         revisions = sorted(repo.revisions, key=lambda r: r.last_modified, reverse=True)
         main = next((r for r in repo.revisions if "main" in r.refs), None)
@@ -434,22 +440,20 @@ def _cache_variants(cache_dir: Path) -> list[Variant]:
         selected = None
         for rev in revisions:
             files = {f.file_path.relative_to(rev.snapshot_path).as_posix(): f.size_on_disk for f in rev.files}
-            weights = _cached_weight_paths(rev.snapshot_path, parse_repo(repo.repo_id)[2], cache_root=cache_dir)
+            weights = _cached_weight_paths(rev.snapshot_path, parsed[2], cache_root=cache_dir)
             if weights is not None:
                 selected = rev, files, weights
                 break
         if selected is None:
             continue
         revision, files, weights = selected
-        if parse_repo(repo.repo_id)[2] != "GGUF":
+        if parsed[2] != "GGUF":
             weight_names = {p.relative_to(revision.snapshot_path).as_posix() for p in weights}
             files = {
                 name: size for name, size in files.items() if not name.endswith(".safetensors") or name in weight_names
             }
         base_repo = base_revision = None
-        if parse_repo(repo.repo_id)[2] == "GGUF" and not any(
-            name in files for name in ("tokenizer.json", "CALIBRATION.json")
-        ):
+        if parsed[2] == "GGUF" and not any(name in files for name in ("tokenizer.json", "CALIBRATION.json")):
             readme = next((f.file_path for f in revision.files if f.file_name == "README.md"), None)
             if readme and readme.is_file():
                 text = readme.read_text(encoding="utf-8", errors="replace")
@@ -799,7 +803,10 @@ PREPARED = "prepared/*"
 
 def download_kwargs(v: Variant, revision: str | None = None) -> dict:
     """snapshot_download filters for one variant and optional pinned revision."""
-    kwargs = {"allow_patterns": [v.gguf_file, *_BASE_FILES]} if v.port == "GGUF" else {"ignore_patterns": ["think/*"]}
+    if v.port == "GGUF" and v.gguf_file is not None:
+        kwargs: dict[str, list[str] | str] = {"allow_patterns": [v.gguf_file, *_BASE_FILES]}
+    else:
+        kwargs = {"ignore_patterns": ["think/*"]}
     revision = revision if revision is not None else v.cache_revision
     if revision is not None:
         kwargs["revision"] = revision
@@ -1133,7 +1140,7 @@ def serve_args(
         if model_dir is None:
             raise FileNotFoundError(f"base model metadata is not downloaded: {v.base_repo}")
         args[1] = str(model_dir)
-    if v.port == "GGUF":
+    if v.port == "GGUF" and v.gguf_file is not None:
         args += ["--gguf", str(local_dir / v.gguf_file)]
     if mode == "eager" and v.port == "bf16" and platform == "cpu":
         args += ["--device", "cpu"]

@@ -1,13 +1,19 @@
 """Traversal and redaction helpers for nested History media contexts."""
 
 import re
+from typing import Literal, cast
+
+_Path = tuple[object, ...]
+_Visit = tuple[Literal["visit"], object, str | None, _Path, str | None]
+_Field = tuple[Literal["field"], _Path, str | None, str | None, str, bool, bool]
+_MediaContainer = dict[object, object] | list[object]
 
 _REDACTED = re.compile(r"<\d+ bytes>")
 
 
-def walk_media(value, context=None, path=(), audio_context=None):
+def walk_media(value, context: str | None = None, path: _Path = (), audio_context: str | None = None):
     """Yield ``(path, context, kind, value, is_audio, is_redacted)`` media fields."""
-    pending = [("visit", value, context, path, audio_context)]
+    pending: list[_Visit | _Field] = [("visit", value, context, path, audio_context)]
     while pending:
         entry = pending.pop()
         if entry[0] == "field":
@@ -92,41 +98,43 @@ def strip_media(value):
         path: f"<{len(item)} bytes>" for path, _context, _kind, item, _audio, redacted in walk_media(value) if redacted
     }
     if isinstance(value, dict):
-        result = {}
+        result: _MediaContainer = {}
     elif isinstance(value, list):
         result = [None] * len(value)
     else:
         return value
 
-    pending = [(value, result, ())]
+    pending: list[tuple[_MediaContainer, _MediaContainer, _Path]] = [(cast(_MediaContainer, value), result, ())]
     while pending:
         source, target, path = pending.pop()
         if isinstance(source, dict):
+            target_dict = cast(dict[object, object], target)
             for key, item in source.items():
                 child = (*path, key)
                 if child in replacements:
-                    target[key] = replacements[child]
+                    target_dict[key] = replacements[child]
                 elif isinstance(item, dict):
-                    target[key] = {}
-                    pending.append((item, target[key], child))
+                    target_dict[key] = {}
+                    pending.append((cast(_MediaContainer, item), cast(_MediaContainer, target_dict[key]), child))
                 elif isinstance(item, list):
-                    target[key] = [None] * len(item)
-                    pending.append((item, target[key], child))
+                    target_dict[key] = [None] * len(item)
+                    pending.append((cast(_MediaContainer, item), cast(_MediaContainer, target_dict[key]), child))
                 else:
-                    target[key] = item
+                    target_dict[key] = item
         else:
+            target_list = cast(list[object], target)
             for index, item in enumerate(source):
                 child = (*path, index)
                 if child in replacements:
-                    target[index] = replacements[child]
+                    target_list[index] = replacements[child]
                 elif isinstance(item, dict):
-                    target[index] = {}
-                    pending.append((item, target[index], child))
+                    target_list[index] = {}
+                    pending.append((cast(_MediaContainer, item), cast(_MediaContainer, target_list[index]), child))
                 elif isinstance(item, list):
-                    target[index] = [None] * len(item)
-                    pending.append((item, target[index], child))
+                    target_list[index] = [None] * len(item)
+                    pending.append((cast(_MediaContainer, item), cast(_MediaContainer, target_list[index]), child))
                 else:
-                    target[index] = item
+                    target_list[index] = item
 
     return result
 

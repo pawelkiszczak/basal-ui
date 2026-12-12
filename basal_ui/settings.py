@@ -124,8 +124,10 @@ def set_preset(kind: str, name: str, value) -> None:
     if not isinstance(name, str) or not 1 <= len(name) <= 64 or name[0] in ". ":
         raise ValueError("name must be 1..64 characters and not start with dot or space")
     data = load()
-    saved = data.get("presets") if isinstance(data.get("presets"), dict) else {}
-    entries = saved.get(kind) if isinstance(saved.get(kind), dict) else {}
+    saved_value = data.get("presets")
+    saved = saved_value if isinstance(saved_value, dict) else {}
+    entries_value = saved.get(kind)
+    entries = entries_value if isinstance(entries_value, dict) else {}
     if value is None:
         entries.pop(name, None)
     else:
@@ -342,7 +344,8 @@ def load_options(model_id: str) -> dict:
 @locked
 def set_load_options(model_id: str, options: dict | None) -> None:
     data = load()
-    saved = data.get("load_options") if isinstance(data.get("load_options"), dict) else {}
+    saved_value = data.get("load_options")
+    saved = saved_value if isinstance(saved_value, dict) else {}
     if options:
         saved[model_id] = options
     else:
