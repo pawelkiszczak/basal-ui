@@ -392,10 +392,9 @@ def test_keys_guard_every_route_and_stats_need_the_admin_key(fleet, tmp_path):
     app = build_app(fleet, fleet.stats, ApiKeys(keys_file), cors_origins=["https://app.example"])
     with TestClient(app, base_url="http://127.0.0.1") as client:
         assert client.get("/v1/capabilities?model=a%2Fone").status_code == 401
-        assert (
-            client.get("/v1/capabilities?model=missing", headers={"Authorization": "Bearer user-secret"}).status_code
-            == 404
-        )
+        assert client.get(
+            "/v1/capabilities?model=missing", headers={"Authorization": "Bearer user-secret"}
+        ).status_code == (404 if engine.feature("capabilities") else 501)
         assert client.post("/v1/systemone", json={"model": "a/one"}).status_code == 401
         assert client.get("/health").status_code == 200
         user = {"Authorization": "Bearer user-secret"}
@@ -1391,6 +1390,11 @@ def test_native_multipart_is_normalized_and_routed(fleet):
         response = client.post(
             "/v1/systemone", content=raw, headers={"content-type": f"multipart/form-data; boundary={boundary}"}
         )
+    if not engine.feature("multipart"):
+        assert response.status_code == 415
+        assert response.json()["code"] == "UNSUPPORTED_MEDIA_TYPE"
+        assert fleet.calls == []
+        return
     assert response.status_code == 200
     assert fleet.calls[0][:2] == ("b/two", "/v1/systemone")
     assert fleet.calls[0][2]["media"][0]["data"] == "UE5H"
@@ -1399,8 +1403,8 @@ def test_native_multipart_is_normalized_and_routed(fleet):
 def test_malformed_multipart_is_rejected_before_forwarding(fleet):
     with TestClient(build_app(fleet, fleet.stats), base_url="http://127.0.0.1") as client:
         response = client.post("/v1/systemone", content=b"broken", headers={"content-type": "multipart/form-data"})
-    assert response.status_code == 400
-    assert response.json()["code"] == "INVALID_REQUEST"
+    assert response.status_code == (400 if engine.feature("multipart") else 415)
+    assert response.json()["code"] == ("INVALID_REQUEST" if engine.feature("multipart") else "UNSUPPORTED_MEDIA_TYPE")
     assert fleet.calls == []
 
 
@@ -1421,7 +1425,7 @@ def test_native_multipart_file_limit_is_enforced(fleet, monkeypatch):
         response = client.post(
             "/v1/systemone", content=raw, headers={"content-type": f"multipart/form-data; boundary={boundary}"}
         )
-    assert response.status_code == 413
+    assert response.status_code == (413 if engine.feature("multipart") else 415)
     assert fleet.calls == []
 
 
@@ -1444,3 +1448,15 @@ def test_gateway_forwards_native_trace_and_per_question_error_mode(fleet, monkey
     assert response.status_code == 200
     assert fleet.calls[0][2] == {key: value for key, value in body.items() if key != "model"}
     assert response.json()["trace"] == {"good": [{"action": "accept"}]}
+
+
+def test_missing_native_gateway_features_fail_without_forwarding(fleet, monkeypatch):
+    monkeypatch.setattr(gateway_module, "feature", lambda name: False)
+    with TestClient(build_app(fleet, fleet.stats), base_url="http://127.0.0.1") as client:
+        capabilities = client.get("/v1/capabilities", params={"model": "a/one"})
+        assert capabilities.status_code == 501
+        assert capabilities.json()["code"] == "CAPABILITIES_UNAVAILABLE"
+        for path in ("/v1/systemone", "/v1/basal", "/v1/decisions", "/decisions"):
+            refused = client.post(path, content=b"unread", headers={"content-type": "multipart/form-data"})
+            assert refused.status_code == 415
+    assert fleet.calls == []
