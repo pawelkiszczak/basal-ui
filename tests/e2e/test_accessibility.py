@@ -1,5 +1,6 @@
 """Browser regressions for focus, ARIA state, and focus retention without model weights."""
 
+import json
 import socket
 import threading
 import time

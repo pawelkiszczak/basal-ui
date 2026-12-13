@@ -112,13 +112,15 @@ def build_app(fleet, stats, keys=None, cors_origins=(), mcp=False, host="127.0.0
         raw = bytearray()
         try:
             async for chunk in request.stream():
-                raw += chunk
+                raw.extend(chunk)
                 if len(raw) > MAX_BODY_BYTES:
                     return error(
                         path, 413, f"request body exceeds {MAX_BODY_BYTES // 1024**2} MiB", "REQUEST_TOO_LARGE"
                     )
         except ClientDisconnect:
             return Response(status_code=499)
+        from basal.prompt import RequestError
+
         try:
             body = json.loads(raw)
         except (ValueError, RecursionError):
@@ -133,7 +135,7 @@ def build_app(fleet, stats, keys=None, cors_origins=(), mcp=False, host="127.0.0
             return error(
                 path, 404, f"model '{model}' is not loaded; loaded models: {loaded_text(loaded)}", "MODEL_NOT_FOUND"
             )
-        if path in SYSTEMONE:  # the child's own API has no model field; Decisions translation drops it itself
+        if path in SYSTEMONE:
             body = {k: v for k, v in body.items() if k != "model"}
         upstream = "/v1/systemone" if path in SYSTEMONE else "/v1/decisions"
         decision = asyncio.create_task(
@@ -147,7 +149,7 @@ def build_app(fleet, stats, keys=None, cors_origins=(), mcp=False, host="127.0.0
                 await asyncio.gather(decision, return_exceptions=True)
                 return Response(status_code=499)
             r = await decision
-        except (KeyError, RuntimeError) as exc:  # unloaded or restarted since the check above
+        except (KeyError, RuntimeError) as exc:
             return error(path, 409, f"model '{model}' is not ready: {exc}", "MODEL_NOT_READY")
         except httpx.HTTPError as exc:
             return error(path, *upstream_error(exc))
@@ -300,6 +302,7 @@ def build_app(fleet, stats, keys=None, cors_origins=(), mcp=False, host="127.0.0
             *[Route(p, forward, methods=["POST"]) for p in SYSTEMONE + DECISIONS],
             Route("/v1/models", models),
             Route("/health", health),
+            Route("/v1/capabilities", capabilities),
             Route("/v1/keys", keys_route),
             Route("/v1/stats", stats_route),
             Route("/metrics", metrics_route),

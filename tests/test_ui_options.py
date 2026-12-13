@@ -164,6 +164,18 @@ def test_two_way_models_load_as_trained(monkeypatch):
     assert options.validate({}, "mlx", variant=BASAL_3)["mlx_forward"] == options.DEFAULTS["mlx_forward"]
 
 
+def test_two_way_llama_modes_use_only_native_graph_paths():
+    if "--llama-graph" not in engine.serve_flags():
+        pytest.skip("needs native LlamaGraph support")
+    cuda = Hardware("cuda", "NVIDIA H100", 80 * 1024**3, None, (9, 0), frozenset({"cuda"}))
+    fp8 = dataclasses.replace(BASAL_3, id="mini-fp8", port="FP8", label="FP8")
+    for variant, mode in ((BASAL_3, "int8"), (fp8, "fp8")):
+        rows = {m["mode"]: m for m in options.available_modes(variant, cuda, catalog.assess(variant, cuda))}
+        assert rows[mode]["available"]
+        assert options.reading_options(variant, mode)["llama_graph"] == "on"
+        assert options.validate({"mode": mode}, mode, variant=variant)["llama_graph"] == "on"
+
+
 PICO = Variant("pico", "Remek/basal-omni-pico", "basal-omni", "pico", "bf16", "bf16", None, 100, True, recurrent=True)
 APPLE = Hardware("apple", "Apple M4 Max", 64 * 1024**3, None, None, frozenset({"mps", "mlx"}))
 
@@ -693,9 +705,16 @@ def test_pico_modes_follow_basal_serve_refusals(monkeypatch):
     assert [m for m, row in modes.items() if row["default"]] == ["fast"]
     for mode in ("fast-exit", "mps"):
         assert modes[mode]["reason"] == options.RECURRENT_REASON
-    for mode in ("fp8", "nvfp4"):
-        # Engine 3.0 serves Qwen3.5 in fp8 at gated shapes it reads from the model; the others are refused here
-        assert modes[mode]["available"] is (mode == "fp8" and not options.gdn_refused("fp8", device=False))
+    if not options.gdn_refused("fp8", device=False):
+        assert not modes["fp8"]["available"]
+        assert modes["fp8"]["requires_fp8_experimental"] is True
+        opted_in = {
+            m["mode"]: m
+            for m in options.available_modes(pico, fla, catalog.assess(pico, fla), {"fp8_experimental": "on"})
+        }
+        assert opted_in["fp8"]["available"]
+        assert opted_in["fp8"]["requires_fp8_experimental"] is True
+    assert not modes["nvfp4"]["available"]
     assert modes["mlx"]["reason"] == modes["mlx-q8"]["reason"] == options.MLX_RECURRENT_REASON
     no_fla = {m["mode"]: m for m in options.available_modes(pico, CUDA, catalog.assess(pico, CUDA))}
     assert no_fla["fast"]["reason"] == no_fla["fast-nocompile"]["reason"] == options.FLA_REASON
@@ -778,6 +797,7 @@ def test_pico_serves_with_mlx_from_its_bf16_weights_with_engine_2_5(monkeypatch,
     # the CPU has no MLX: the device reason comes first
     assert options.available_modes(PICO, CPU, catalog.assess(PICO, CPU))[0]["mode"] == "fast"
     cpu = {m["mode"]: m for m in options.available_modes(PICO, CPU, catalog.assess(PICO, CPU))}
+    assert not cpu["fp8"]["available"] and "requires_fp8_experimental" not in cpu["fp8"]
     assert cpu["mlx"]["reason"] == options.OPTION_TEMPLATES["mode_mlx_device"]
 
 
@@ -852,6 +872,8 @@ def test_load_options_reach_the_command_are_remembered_and_reused_by_restart(tmp
         assert settings.load_options("mini") == {"max_batch": 8}
         listed = client.get("/api/models/options", params={"id": "mini"}).json()
         assert listed["defaults"]["max_batch"] == 64 and {m["mode"] for m in listed["modes"]} >= {"eager", "tpu"}
+        for key in ("fp8_experimental", "dual_reading", "state_cache_match", "stall_exit"):
+            assert listed["load_choices"][key] == list(options.CHOICES[key])
 
 
 def test_revision_is_validated_but_never_emitted_as_a_serve_flag():
@@ -893,6 +915,15 @@ def test_installed_parser_choices_and_defaults_round_trip():
             assert getattr(parsed, key) == (
                 engine.serve_option("--soam")[1] if key == "soam" and value == "auto" else value
             )
+    for key in ("fp8_experimental", "dual_reading", "state_cache_match", "stall_exit"):
+        metadata = engine.serve_option("--" + key.replace("_", "-"))
+        if metadata is None:
+            continue
+        choices, default = metadata
+        assert options.CHOICES[key] == choices and options.DEFAULTS[key] == default
+        for value in choices:
+            parsed = actual.parse_args(options.args({key: value}))
+            assert getattr(parsed, key) == value
 
 
 def test_graph_budget_uses_selected_mode_and_numeric_boundaries():

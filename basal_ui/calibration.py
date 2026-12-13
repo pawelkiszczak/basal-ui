@@ -133,7 +133,15 @@ def rows_provenance(path, original):
         if row_name != pair_name or row_revision and pair_revision and row_revision != pair_revision:
             raise ValueError("model or revision differs between saved rows and paired calibration")
         revision = pair_revision or row_revision
-        return header, layout, {"model": pair_name, **({"revision": revision} if revision else {})}
+        for field in ("model_files", "model_content", "model_weights"):
+            row_value, pair_value = header.get(field), fitted.get(field)
+            if row_value != pair_value:
+                raise ValueError(f"{field} differs between saved rows and paired calibration")
+        identity = {"model": pair_name, **({"revision": revision} if revision else {})}
+        identity.update(
+            {field: fitted[field] for field in ("model_files", "model_content", "model_weights") if fitted.get(field)}
+        )
+        return header, layout, identity
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         raise ValueError(f"cannot verify saved rows provenance: {exc}") from exc
 
@@ -399,6 +407,8 @@ def keep_options(local_dir, mode, options, compare="shipped", rows=None):
                 head.get("model_files"),
                 head.get("model_content"),
             )
+            if hasattr(calibrate, "model_weights_id"):
+                identity += (head.get("model_weights"),)
             why = calibrate.validate_baseline(
                 baseline, path.name, head.get("orders"), options.get("layout") or head.get("layout"), identity
             )
@@ -489,7 +499,7 @@ def name_snapshot(path, local_dir):
     if (
         not isinstance(fitted, dict)
         or fitted.get("model") != str(local_dir)
-        or any(key in fitted for key in ("revision", "model_files", "model_content"))
+        or any(key in fitted for key in ("revision", "model_files", "model_content", "model_weights"))
     ):
         return
     model, revision = model_identity(str(local_dir), Path(local_dir))

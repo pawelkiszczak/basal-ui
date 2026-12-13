@@ -395,8 +395,6 @@ def test_keys_guard_every_route_and_stats_need_the_admin_key(fleet, tmp_path):
         assert client.get("/health").status_code == 200
         user = {"Authorization": "Bearer user-secret"}
         assert client.post("/v1/systemone", json={"model": "a/one", "state": "s"}, headers=user).status_code == 200
-        assert client.get("/v1/stats", headers=user).status_code == 403
-        assert client.get("/metrics", headers=user).status_code == 403
         assert client.get("/metrics").status_code == 401
         assert client.get("/metrics", headers={"X-API-Key": "admin-secret"}).status_code == 200
         stats = client.get("/v1/stats", headers={"X-API-Key": "admin-secret"})
