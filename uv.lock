@@ -186,6 +186,18 @@ dev = [
     { name = "torch", version = "2.14.1+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "sys_platform == 'linux'" },
     { name = "ty" },
 ]
+engine = [
+    { name = "basal-engine" },
+    { name = "torch", version = "2.14.1", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux'" },
+    { name = "torch", version = "2.14.1+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "sys_platform == 'linux'" },
+]
+quality = [
+    { name = "ruff" },
+    { name = "ty" },
+]
+test = [
+    { name = "pytest" },
+]
 
 [package.metadata]
 requires-dist = [
@@ -212,6 +224,16 @@ dev = [
     { name = "torch", marker = "sys_platform == 'linux'", index = "https://download.pytorch.org/whl/cpu" },
     { name = "ty", specifier = ">=1.4.0" },
 ]
+engine = [
+    { name = "basal-engine", url = "https://github.com/rkinas/basal/archive/refs/tags/v3.0.3.tar.gz" },
+    { name = "torch", marker = "sys_platform != 'linux'" },
+    { name = "torch", marker = "sys_platform == 'linux'", index = "https://download.pytorch.org/whl/cpu" },
+]
+quality = [
+    { name = "ruff", specifier = ">=0.17" },
+    { name = "ty", specifier = ">=1.4.0" },
+]
+test = [{ name = "pytest" }]
 
 [[package]]
 name = "certifi"

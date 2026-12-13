@@ -24,6 +24,10 @@ release it installs. `make engine REF=…` switches to another release-tag archi
 share the `basal/` files, so `make engine` removes both names first. An Engine outside `SUPPORTED_RANGE` starts only with
 `BASAL_UI_ENGINE_UNCHECKED=1` (see the README, "Experimental engine").
 
+The `dev` group includes `quality` (Ruff/ty), `test` (pytest), and `engine` (pinned Engine/PyTorch), plus local
+hook and coverage tools. CI selects only the groups it uses with `--no-default-groups`. The quality job retains
+the Engine and PyTorch because ty resolves their imports; removing them would weaken or break production checks.
+
 ## Code style
 
 - Python: 120 columns; Ruff (`F,I,B,UP,SIM`, `[tool.ruff.lint]` in `pyproject.toml`) and `ruff format`; run
@@ -81,8 +85,12 @@ A main push reuses a successful stage push only when their Git trees match and n
 supersedes it. It reuses both compatibility results and the exact `release-package` artifact bundle; changed source
 or unavailable evidence runs the matrix and package qualification normally. Main still runs its own quality and
 browser checks and reports an exact-commit `ci-ok`; hardware qualifications are never implicitly reused.
-Ruff and ty run once per workflow. Baseline installs use `uv sync --locked`; intentional Engine overlays use
-`--no-sync`. Packaging orchestration uses only `packaging`, not another full development/Engine installation.
+Ruff and ty run once per workflow. Baseline installs use locked, job-specific groups; non-pinned cells omit
+`basal-engine`/`basal-sdk` before installing their selected Engine, rather than installing and discarding the pin.
+The namespace cleanup and an exact-version assertion guard the intentional overlay; tests use `--no-sync`.
+Chromium smoke installs only the headless shell and caches browser binaries by OS, architecture and installed
+Playwright version. Native system dependencies are still checked on every run. Virtual environments are not cached.
+Packaging orchestration uses only `packaging`, not another full development/Engine installation.
 Each newly built wheel and sdist is independently installed outside the checkout and started with the pinned Engine.
 The bundle includes both distributions, the smoke report and a source/version/Engine-bound SHA-256 manifest.
 `ci-ok` aggregates all required jobs and remains required by branch protection.
@@ -251,7 +259,7 @@ is the pin, `PINNED_RELEASE`) and `SUPPORTED_RANGE`. CI's engine matrix is gener
 
 1. Edit `TESTED_RELEASES` and `SUPPORTED_RANGE` in `basal_ui/engine.py`.
 2. Edit the pinned package and url in `pyproject.toml` `[tool.uv.sources]` (uv cannot read Python) and run `uv lock`;
-   when the package name changes (Engine 3.x is `basal-engine`, 2.x `basal`), name it in the `dev` group too.
+   when the package name changes (Engine 3.x is `basal-engine`, 2.x `basal`), name it in the `engine` group too.
 3. Edit the install lines and the engine badge in `README.md`, and the install line in `docs/E2E.md`.
 
 `make test` (`tests/test_engine_gate.py::test_every_pin_names_the_tested_release`) fails until they all agree.

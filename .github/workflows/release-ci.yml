@@ -44,7 +44,7 @@ jobs:
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
         with:
           enable-cache: true
-      - run: uv sync --locked --group dev --extra mcp --python 3.13
+      - run: uv sync --locked --no-default-groups --group quality --group engine --extra mcp --python 3.13
       - run: make lint typecheck
 
   ci:
@@ -60,12 +60,27 @@ jobs:
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
         with:
           enable-cache: true
-      - run: uv sync --locked --group dev --extra mcp --python ${{ matrix.python }}
-      # Engine 2.x and 3.x share basal/: remove all distributions before an intentional overlay.
+      - if: matrix.engine == needs.releases.outputs.pinned
+        run: uv sync --locked --no-default-groups --group test --group engine --extra mcp --python ${{ matrix.python }}
+      # Skip the pinned distributions entirely, retaining their locked dependency baseline.
       - if: matrix.engine != needs.releases.outputs.pinned
         run: |
+          uv sync --locked --no-default-groups --group test --group engine --extra mcp \
+            --python ${{ matrix.python }} --no-install-package basal-engine --no-install-package basal-sdk
           uv pip uninstall basal basal-engine basal-sdk
           uv pip install "https://github.com/rkinas/basal/archive/refs/tags/${{ matrix.engine }}.tar.gz"
+      - name: Verify the selected Engine and reject overlapping namespaces
+        env:
+          EXPECTED_ENGINE: ${{ matrix.engine }}
+        run: |
+          uv run --no-sync python - <<'PY'
+          import os
+          from basal_ui import engine
+          engine.check()
+          actual, _ = engine.installed()
+          expected = os.environ["EXPECTED_ENGINE"].removeprefix("v")
+          assert actual == expected, (actual, expected)
+          PY
       - run: uv run --no-sync python -m scripts.ci_plan --suite "${{ matrix.suite }}" -- --junitxml=unit.xml
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         if: always()
@@ -82,8 +97,18 @@ jobs:
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2  # v10.3.3
         with:
           enable-cache: true
-      - run: uv sync --locked --group dev --extra mcp --extra e2e --python 3.13
-      - run: uv run --no-sync playwright install --with-deps chromium
+      - run: uv sync --locked --no-default-groups --group test --group engine --extra mcp --extra e2e --python 3.13
+      - id: playwright
+        name: Read the locked Playwright version
+        run: |
+          version=$(uv run --no-sync python -c 'from importlib.metadata import version; print(version("playwright"))')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25  # v5
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright.outputs.version }}-headless
+      # Always check native libraries; only browser downloads are cached.
+      - run: uv run --no-sync playwright install --with-deps --only-shell chromium
       - run: mkdir -p "$BASAL_E2E_MODELS_DIR" && make browser-smoke ARGS='--junitxml=browser.xml'
         env:
           HF_HOME: ${{ runner.temp }}/browser-hf

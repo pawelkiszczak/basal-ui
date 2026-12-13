@@ -48,15 +48,16 @@ mcp = ["mcp>=2.3,<3"]
 e2e = ["playwright>=1.48"]
 
 [dependency-groups]
+quality = ["ruff>=0.17", "ty>=1.4.0"]
+test = ["pytest"]
+engine = ["basal-engine", "torch"]  # newest supported Engine; also needed for production type resolution
 dev = [
-    "basal-engine",
-    "torch",
-    "pytest",
-    "ruff>=0.17",
-    "ty>=1.4.0",
+    { include-group = "quality" },
+    { include-group = "test" },
+    { include-group = "engine" },
     "pre-commit>=4.6.2",
     "pytest-cov>=7.1.0",
-]  # basal-engine: the newest engine release in the supported range
+]
 
 [project.scripts]
 basal-ui = "basal_ui.__main__:main"  # checks the engine before basal_ui.app imports it
