@@ -926,6 +926,104 @@ def test_installed_parser_choices_and_defaults_round_trip():
             assert getattr(parsed, key) == value
 
 
+def test_engine_303_serving_options_follow_native_parser(tmp_path):
+    from basal.server import parser
+
+    keys = (
+        "varloop_passes",
+        "varloop_exit_tau",
+        "fp8_experimental",
+        "dual_reading",
+        "response_cache_mb",
+        "response_cache_ttl",
+        "state_cache_dir",
+        "state_cache_disk_gb",
+        "state_cache_match",
+        "stall_exit",
+        "require_graph_shapes",
+    )
+    if any(engine.serve_option("--" + key.replace("_", "-")) is None for key in keys):
+        pytest.skip("needs native Engine 3.0.3 serving options")
+
+    values = {
+        "varloop_passes": 2,
+        "varloop_exit_tau": 0.75,
+        "fp8_experimental": "on",
+        "dual_reading": "prefix",
+        "response_cache_mb": 12.5,
+        "response_cache_ttl": 90.0,
+        "state_cache_dir": str(tmp_path / "private-state-cache"),
+        "state_cache_disk_gb": 4.5,
+        "state_cache_match": "whole",
+        "stall_exit": "on",
+        "require_graph_shapes": str(tmp_path / "graph-shapes.json"),
+    }
+    native = parser()
+    parsed = native.parse_args(options.args(values))
+    for key, value in values.items():
+        expected = value
+        if key == "require_graph_shapes":
+            from pathlib import Path
+
+            expected = Path(value)
+        assert getattr(parsed, key) == expected
+        assert options.DEFAULTS[key] == getattr(native.parse_args([]), key)
+
+
+def test_native_serve_options_reject_response_ttl_without_its_cache():
+    if "--response-cache-ttl" not in engine.serve_flags():
+        pytest.skip("needs native response-cache serving options")
+    selected = options.validate({"response_cache_ttl": 90}, "fast")
+    with pytest.raises(ValueError, match="response-cache-ttl needs --response-cache-mb"):
+        options.check_combination(BF16, CUDA, selected, "fast")
+
+
+def test_engine_303_nondefault_options_are_unavailable_on_older_parsers(monkeypatch):
+    flags = engine.serve_flags()
+    values = {
+        "varloop_passes": 2,
+        "varloop_exit_tau": 0.5,
+        "fp8_experimental": "on",
+        "dual_reading": "prefix",
+        "response_cache_mb": 1.0,
+        "response_cache_ttl": 1.0,
+        "state_cache_dir": "/tmp/cache",
+        "state_cache_disk_gb": 1.0,
+        "state_cache_match": "whole",
+        "stall_exit": "on",
+        "require_graph_shapes": "/tmp/graph-shapes.json",
+    }
+    monkeypatch.setattr(options, "serve_flags", lambda: flags - {"--" + key.replace("_", "-") for key in values})
+    unavailable = options.unavailable_options()
+    for key, value in values.items():
+        assert key in unavailable
+        assert options.args({key: options.DEFAULTS[key]}) == []
+        with pytest.raises(ValueError, match=rf"load option {key}:"):
+            options.validate({key: value})
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("varloop_passes", True),
+        ("varloop_passes", 1.5),
+        ("varloop_passes", 0),
+        ("varloop_exit_tau", float("nan")),
+        ("varloop_exit_tau", float("inf")),
+        ("varloop_exit_tau", -0.1),
+        ("varloop_exit_tau", 1.1),
+        ("response_cache_mb", 0),
+        ("response_cache_mb", float("inf")),
+        ("response_cache_ttl", float("nan")),
+        ("state_cache_disk_gb", 0),
+        ("state_cache_disk_gb", True),
+    ],
+)
+def test_engine_303_numeric_serving_options_reject_invalid_values(key, value):
+    with pytest.raises(ValueError, match=key):
+        options.validate({key: value})
+
+
 def test_graph_budget_uses_selected_mode_and_numeric_boundaries():
     graph = catalog.assess(BF16, CUDA, {"mode": "fast", "graph_memory_gb": 2.5})
     eager = catalog.assess(BF16, CUDA, {"mode": "eager", "graph_memory_gb": 2.5})

@@ -391,6 +391,11 @@ def test_keys_guard_every_route_and_stats_need_the_admin_key(fleet, tmp_path):
     fleet.stats.record("a/one", {"answers": {}}, 1.0)
     app = build_app(fleet, fleet.stats, ApiKeys(keys_file), cors_origins=["https://app.example"])
     with TestClient(app, base_url="http://127.0.0.1") as client:
+        assert client.get("/v1/capabilities?model=a%2Fone").status_code == 401
+        assert (
+            client.get("/v1/capabilities?model=missing", headers={"Authorization": "Bearer user-secret"}).status_code
+            == 404
+        )
         assert client.post("/v1/systemone", json={"model": "a/one"}).status_code == 401
         assert client.get("/health").status_code == 200
         user = {"Authorization": "Bearer user-secret"}
@@ -1370,3 +1375,72 @@ def test_cascade_gateway_protocols_and_missing_fallback_probabilities(tmp_path, 
         sync = fleet.decide("route", request, path="/v1/decisions", source="api")
     assert sync.status_code == 200 and sync.json()["answers"][0]["choice"] == "invoice"
     assert received[-1][0] == "/v1/systemone"
+
+
+def test_native_multipart_is_normalized_and_routed(fleet):
+    boundary = "basal-boundary"
+    raw = (
+        f'--{boundary}\r\nContent-Disposition: form-data; name="request"\r\n'
+        "Content-Type: application/json\r\n\r\n"
+        '{"model":"b/two","state":"receipt","questions":{"q":{"type":"noul"}}}\r\n'
+        f'--{boundary}\r\nContent-Disposition: form-data; name="media"; filename="receipt.png"\r\n'
+        "Content-Type: image/png\r\n\r\nPNG\r\n"
+        f"--{boundary}--\r\n"
+    )
+    with TestClient(build_app(fleet, fleet.stats), base_url="http://127.0.0.1") as client:
+        response = client.post(
+            "/v1/systemone", content=raw, headers={"content-type": f"multipart/form-data; boundary={boundary}"}
+        )
+    assert response.status_code == 200
+    assert fleet.calls[0][:2] == ("b/two", "/v1/systemone")
+    assert fleet.calls[0][2]["media"][0]["data"] == "UE5H"
+
+
+def test_malformed_multipart_is_rejected_before_forwarding(fleet):
+    with TestClient(build_app(fleet, fleet.stats), base_url="http://127.0.0.1") as client:
+        response = client.post("/v1/systemone", content=b"broken", headers={"content-type": "multipart/form-data"})
+    assert response.status_code == 400
+    assert response.json()["code"] == "INVALID_REQUEST"
+    assert fleet.calls == []
+
+
+def test_native_multipart_file_limit_is_enforced(fleet, monkeypatch):
+    from basal import media
+
+    monkeypatch.setattr(media, "MAX_BYTES", 2)
+    boundary = "basal-boundary"
+    raw = (
+        f'--{boundary}\r\nContent-Disposition: form-data; name="request"\r\n'
+        "Content-Type: application/json\r\n\r\n"
+        '{"model":"a/one","state":"receipt","questions":{"q":{"type":"noul"}}}\r\n'
+        f'--{boundary}\r\nContent-Disposition: form-data; name="media"; filename="receipt.png"\r\n'
+        "Content-Type: image/png\r\n\r\nPNG\r\n"
+        f"--{boundary}--\r\n"
+    )
+    with TestClient(build_app(fleet, fleet.stats), base_url="http://127.0.0.1") as client:
+        response = client.post(
+            "/v1/systemone", content=raw, headers={"content-type": f"multipart/form-data; boundary={boundary}"}
+        )
+    assert response.status_code == 413
+    assert fleet.calls == []
+
+
+def test_gateway_forwards_native_trace_and_per_question_error_mode(fleet, monkeypatch):
+    body = {
+        "model": "a/one",
+        "state": "s",
+        "questions": {"bad": "invalid", "good": {"type": "noul"}},
+        "trace": True,
+        "errors": "per_question",
+    }
+
+    async def answer(self, client, sent, path="/v1/systemone"):
+        fleet.calls.append((self.model, path, sent))
+        return httpx.Response(200, json={"answers": {}, "trace": {"good": [{"action": "accept"}]}})
+
+    monkeypatch.setattr(Runner, "adecide", answer)
+    with TestClient(build_app(fleet, fleet.stats), base_url="http://127.0.0.1") as client:
+        response = client.post("/v1/systemone", json=body)
+    assert response.status_code == 200
+    assert fleet.calls[0][2] == {key: value for key, value in body.items() if key != "model"}
+    assert response.json()["trace"] == {"good": [{"action": "accept"}]}

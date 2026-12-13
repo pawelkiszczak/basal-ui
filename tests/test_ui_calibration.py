@@ -912,6 +912,7 @@ def test_keep_options_rejects_another_checkpoint_saved_rows_baseline(tmp_path):
     )
     assert calibration.keep_options(model, "eager", {}, rows=rows) == {}
 
+
 def test_fit_uses_active_model_snapshot_and_options(tmp_path, monkeypatch, config):
     monkeypatch.setattr(engine, "calibrate_flags", lambda: {"--keep-shipped"})
     seen, calls = [], []
@@ -1131,6 +1132,7 @@ def test_dual_model_reports_native_main_and_active_prefix_calibrations(tmp_path,
     assert shipped["file"] == str(main) and shipped["context"]["layout"] == "canonical"
     assert shipped["prefix"]["file"] == str(prefix)
     assert shipped["prefix"]["context"]["layout"] == "header"
+
 
 def test_missing_model_snapshot_refits_saved_rows_without_engine_or_reservation(tmp_path, monkeypatch):
     fleet, app = make_app(tmp_path)

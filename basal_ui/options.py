@@ -27,6 +27,8 @@ LIMIT_DEFAULTS = {
     "max_prompt_mb": 512,
     "stall_s": None,
 }
+
+
 def _native_option(key, fallback):
     return (serve_option("--" + key.replace("_", "-")) or ((), fallback))[1]
 
@@ -261,7 +263,13 @@ def _number(key, value):
             valid = math.isfinite(value)
         except OverflowError:
             valid = False
-    strict_integer = key in ("order_average", "reread_max_tokens", "fp8_bf16_layers", "rank_max_candidates")
+    strict_integer = key in (
+        "order_average",
+        "reread_max_tokens",
+        "fp8_bf16_layers",
+        "rank_max_candidates",
+        "varloop_passes",
+    )
     if not valid or (integer and int(value) != value) or (strict_integer and not isinstance(value, int)):
         raise ValueError(f"load option {key} must be {'an integer' if integer else 'a number'}")
     if (value <= lo if open_lo else value < lo) or (hi is not None and value > hi):
@@ -347,7 +355,7 @@ def validate(options: dict | None, default_mode: str | None = None, media=False,
             if (
                 not isinstance(value, list)
                 or len(value) != 2
-                or any(isinstance(x, bool) or not isinstance(x, (int, float)) for x in value)
+                or any(isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x) for x in value)
                 or not 0 <= value[0] <= value[1] <= 1
             ):
                 raise ValueError("load option auto_band must be [low, high] with 0 <= low <= high <= 1")
@@ -777,6 +785,29 @@ def int8_unavailable(v, hw):
     if hw.platform != "cuda" or (hw.cuda_capability or (0, 0)) < (8, 0) or "rocm" in hw.engines:
         return OPTION_TEMPLATES["mode_int8_hardware"]
     return None
+
+
+def recurrent_fp8_gate(v, load_options=None, model_dir=None):
+    """Native Qwen3.5 FP8 shape gate -> (current reason, whether experimental alone clears it)."""
+    if not v.recurrent:
+        return None, False
+    settings = load_options or {}
+    if "--fp8-experimental" not in serve_flags():
+        return OPTION_TEMPLATES["option_engine_3"], False
+    from basal import gdn_graph
+
+    scaling = settings.get("fp8_scaling", "auto")
+    model_dir = model_dir or getattr(v, "local_dir", None)
+    if model_dir:
+        refusal = gdn_graph.fp8_shape_refused(model_dir, scaling)
+        requires = refusal is not None and gdn_graph.fp8_shape_refused(model_dir, scaling, experimental=True) is None
+    else:
+        resolved = gdn_graph.fp8_scaling_of_gdn(scaling)
+        requires = not (gdn_graph.GDN_FP8_SHAPES.get(resolved) or {})
+        refusal = None if settings.get("fp8_experimental") == "on" else (OPTION_TEMPLATES["mode_gdn_fp8_experimental"])
+    if settings.get("fp8_experimental") == "on" and requires:
+        refusal = None
+    return refusal, requires
 
 
 def two_way_unavailable(v, mode):
