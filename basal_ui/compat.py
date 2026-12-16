@@ -76,7 +76,7 @@ def child_request(path, body):
 
         return internal, decisions_reply
     try:
-        validate_systemone(body)
+        validate_systemone(body, allow_question_errors=body.get("errors") == "per_question")
         internal = systemone_media(body)
     except (ValueError, KeyError, TypeError) as e:
         status, message, code, _ = _error_args(e)
@@ -159,12 +159,14 @@ def systemone_media(body):
     return out
 
 
-def validate_systemone(body):
+def validate_systemone(body, allow_question_errors=False):
     """Shape checks of a System One request before it reaches basal-serve, including the values basal-serve 2.4.1
     answers with a 500 from inside the engine (a non-numeric max_error, set bounds that are not integers)."""
     questions = body.get("questions")
     if not isinstance(questions, dict) or not questions:
         raise ValueError("questions must be a non-empty object")
+    if allow_question_errors:
+        return
     for name, question in questions.items():
         if not isinstance(question, dict):
             raise ValueError(f"question {name!r} must be an object")
@@ -324,7 +326,7 @@ def decision_response(result, spec, values):
                     raise ValueError("choice is not in the request")
                 chosen = choices[ans["choice"]]
             else:
-                chosen = max(probs, key=lambda p: p["probability"])["value"]
+                chosen = max(probs or [], key=lambda p: p["probability"])["value"]
             answers.append(
                 {"type": typ, "name": name, "choice": chosen, "probabilities": probs, "confidence": ans["confidence"]}
             )

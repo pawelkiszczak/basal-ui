@@ -6,7 +6,7 @@ run, load it, ask typed questions with calibrated confidence, and serve it to yo
 [![Release CI](https://github.com/pawelkiszczak/basal-ui/actions/workflows/release-ci.yml/badge.svg?branch=stage)](https://github.com/pawelkiszczak/basal-ui/actions/workflows/release-ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/basal-ui)](https://pypi.org/project/basal-ui/)
 [![Python](https://img.shields.io/badge/python-3.10%E2%80%933.13-blue)](https://pypi.org/project/basal-ui/)
-[![Engine](https://img.shields.io/badge/engine-basal%20%3E%3D2.4.1%2C%3C3.1-6b5b95)](https://github.com/rkinas/basal)
+[![Engine](https://img.shields.io/badge/engine-basal%20%3E%3D2.4.1%2C%3C3.0.5-6b5b95)](https://github.com/rkinas/basal)
 [![License](https://img.shields.io/github/license/pawelkiszczak/basal-ui)](LICENSE)
 
 ![basal-ui tour: load basal-2.0-mini in Model manager, then ask it a question in the Playground](https://raw.githubusercontent.com/pawelkiszczak/basal-ui/main/docs/images/tour.gif)
@@ -98,7 +98,7 @@ basal-ui checks for the Engine at startup and refuses to start without it, print
 
 ## Supported engine range
 
-basal-ui runs on upstream engine releases `>=2.4.1,<3.1` (see `basal_ui/engine.py`). Engine 3.x is published as
+basal-ui runs on upstream engine releases `>=2.4.1,<3.0.5` (see `basal_ui/engine.py`). Engine 3.x is published as
 `basal-engine` (`uv pip install "basal-engine[mlx]==3.0.3"`, or its tag archive as above); 2.x releases install as
 `basal` from their tag archives. Never install both packages: they share the `basal/` files, and basal-ui refuses to
 start until one is removed. An engine outside that range is refused with the install command of a supported release.

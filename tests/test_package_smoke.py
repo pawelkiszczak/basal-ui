@@ -3,11 +3,14 @@ import os
 import subprocess
 import sys
 import tarfile
+import threading
 import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 
 import pytest
 
-from scripts.package_smoke import PACKAGE_FILES, _stop_app, validate_artifacts, validate_import_origin
+from scripts.package_smoke import PACKAGE_FILES, _stop_app, _wait_for_app, validate_artifacts, validate_import_origin
 
 
 def _distribution(
@@ -127,3 +130,31 @@ def test_force_killed_app_is_a_shutdown_failure():
         if process.poll() is None:
             process.kill()
             process.wait()
+
+
+@pytest.mark.parametrize("missing", ["/static/fonts/manrope.ttf", "/static/undeclared-view.js"])
+def test_installed_app_smoke_rejects_missing_bundled_or_referenced_asset(missing):
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == missing:
+                self.send_error(404)
+                return
+            body = b"{}" if self.path == "/api/status" else b"asset"
+            if self.path == "/":
+                body = f'<html><script src="{missing}"></script></html>'.encode()
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            with pytest.raises(RuntimeError, match="packaged app request failed:.*404"):
+                _wait_for_app(SimpleNamespace(poll=lambda: None), server.server_port)
+        finally:
+            server.shutdown()
+            thread.join()

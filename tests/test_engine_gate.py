@@ -33,7 +33,7 @@ def test_a_supported_release_runs_as_is(monkeypatch):
     }
 
 
-@pytest.mark.parametrize("version", ["3.1.0", "2.4.0", "not-a-version"])
+@pytest.mark.parametrize("version", ["3.0.5", "3.1.0", "2.4.0", "not-a-version"])
 def test_an_engine_outside_the_range_is_refused_unless_unchecked(monkeypatch, version):
     fake_engine(monkeypatch, version)
     monkeypatch.delenv(engine.UNCHECKED_ENV, raising=False)
@@ -129,7 +129,7 @@ def test_every_pin_names_the_tested_release():
     """basal_ui/engine.py holds the engine release; uv's source, the install lines and CI must name the same one
     (bumping it: CONTRIBUTING.md, "Bumping the engine")."""
     assert engine.TESTED_RELEASES == ("2.4.1", "2.5.0", "2.5.1", "2.6.0", "2.8.0", "3.0.3")
-    assert engine.SUPPORTED_RANGE == ">=2.4.1,<3.1"
+    assert engine.SUPPORTED_RANGE == ">=2.4.1,<3.0.5"
     assert engine.PINNED_RELEASE in engine.SUPPORTED
     lock = (ROOT / "uv.lock").read_text()
     assert (

@@ -164,6 +164,18 @@ def test_two_way_models_load_as_trained(monkeypatch):
     assert options.validate({}, "mlx", variant=BASAL_3)["mlx_forward"] == options.DEFAULTS["mlx_forward"]
 
 
+def test_two_way_llama_modes_use_only_native_graph_paths():
+    if "--llama-graph" not in engine.serve_flags():
+        pytest.skip("needs native LlamaGraph support")
+    cuda = Hardware("cuda", "NVIDIA H100", 80 * 1024**3, None, (9, 0), frozenset({"cuda"}))
+    fp8 = dataclasses.replace(BASAL_3, id="mini-fp8", port="FP8", label="FP8")
+    for variant, mode in ((BASAL_3, "int8"), (fp8, "fp8")):
+        rows = {m["mode"]: m for m in options.available_modes(variant, cuda, catalog.assess(variant, cuda))}
+        assert rows[mode]["available"]
+        assert options.reading_options(variant, mode)["llama_graph"] == "on"
+        assert options.validate({"mode": mode}, mode, variant=variant)["llama_graph"] == "on"
+
+
 PICO = Variant("pico", "Remek/basal-omni-pico", "basal-omni", "pico", "bf16", "bf16", None, 100, True, recurrent=True)
 APPLE = Hardware("apple", "Apple M4 Max", 64 * 1024**3, None, None, frozenset({"mps", "mlx"}))
 
@@ -693,9 +705,16 @@ def test_pico_modes_follow_basal_serve_refusals(monkeypatch):
     assert [m for m, row in modes.items() if row["default"]] == ["fast"]
     for mode in ("fast-exit", "mps"):
         assert modes[mode]["reason"] == options.RECURRENT_REASON
-    for mode in ("fp8", "nvfp4"):
-        # Engine 3.0 serves Qwen3.5 in fp8 at gated shapes it reads from the model; the others are refused here
-        assert modes[mode]["available"] is (mode == "fp8" and not options.gdn_refused("fp8", device=False))
+    if not options.gdn_refused("fp8", device=False):
+        assert not modes["fp8"]["available"]
+        assert modes["fp8"]["requires_fp8_experimental"] is True
+        opted_in = {
+            m["mode"]: m
+            for m in options.available_modes(pico, fla, catalog.assess(pico, fla), {"fp8_experimental": "on"})
+        }
+        assert opted_in["fp8"]["available"]
+        assert opted_in["fp8"]["requires_fp8_experimental"] is True
+    assert not modes["nvfp4"]["available"]
     assert modes["mlx"]["reason"] == modes["mlx-q8"]["reason"] == options.MLX_RECURRENT_REASON
     no_fla = {m["mode"]: m for m in options.available_modes(pico, CUDA, catalog.assess(pico, CUDA))}
     assert no_fla["fast"]["reason"] == no_fla["fast-nocompile"]["reason"] == options.FLA_REASON
@@ -778,6 +797,7 @@ def test_pico_serves_with_mlx_from_its_bf16_weights_with_engine_2_5(monkeypatch,
     # the CPU has no MLX: the device reason comes first
     assert options.available_modes(PICO, CPU, catalog.assess(PICO, CPU))[0]["mode"] == "fast"
     cpu = {m["mode"]: m for m in options.available_modes(PICO, CPU, catalog.assess(PICO, CPU))}
+    assert not cpu["fp8"]["available"] and "requires_fp8_experimental" not in cpu["fp8"]
     assert cpu["mlx"]["reason"] == options.OPTION_TEMPLATES["mode_mlx_device"]
 
 
@@ -852,6 +872,8 @@ def test_load_options_reach_the_command_are_remembered_and_reused_by_restart(tmp
         assert settings.load_options("mini") == {"max_batch": 8}
         listed = client.get("/api/models/options", params={"id": "mini"}).json()
         assert listed["defaults"]["max_batch"] == 64 and {m["mode"] for m in listed["modes"]} >= {"eager", "tpu"}
+        for key in ("fp8_experimental", "dual_reading", "state_cache_match", "stall_exit"):
+            assert listed["load_choices"][key] == list(options.CHOICES[key])
 
 
 def test_revision_is_validated_but_never_emitted_as_a_serve_flag():
@@ -893,6 +915,113 @@ def test_installed_parser_choices_and_defaults_round_trip():
             assert getattr(parsed, key) == (
                 engine.serve_option("--soam")[1] if key == "soam" and value == "auto" else value
             )
+    for key in ("fp8_experimental", "dual_reading", "state_cache_match", "stall_exit"):
+        metadata = engine.serve_option("--" + key.replace("_", "-"))
+        if metadata is None:
+            continue
+        choices, default = metadata
+        assert options.CHOICES[key] == choices and options.DEFAULTS[key] == default
+        for value in choices:
+            parsed = actual.parse_args(options.args({key: value}))
+            assert getattr(parsed, key) == value
+
+
+def test_engine_303_serving_options_follow_native_parser(tmp_path):
+    from basal.server import parser
+
+    keys = (
+        "varloop_passes",
+        "varloop_exit_tau",
+        "fp8_experimental",
+        "dual_reading",
+        "response_cache_mb",
+        "response_cache_ttl",
+        "state_cache_dir",
+        "state_cache_disk_gb",
+        "state_cache_match",
+        "stall_exit",
+        "require_graph_shapes",
+    )
+    if any(engine.serve_option("--" + key.replace("_", "-")) is None for key in keys):
+        pytest.skip("needs native Engine 3.0.3 serving options")
+
+    values = {
+        "varloop_passes": 2,
+        "varloop_exit_tau": 0.75,
+        "fp8_experimental": "on",
+        "dual_reading": "prefix",
+        "response_cache_mb": 12.5,
+        "response_cache_ttl": 90.0,
+        "state_cache_dir": str(tmp_path / "private-state-cache"),
+        "state_cache_disk_gb": 4.5,
+        "state_cache_match": "whole",
+        "stall_exit": "on",
+        "require_graph_shapes": str(tmp_path / "graph-shapes.json"),
+    }
+    native = parser()
+    parsed = native.parse_args(options.args(values))
+    for key, value in values.items():
+        expected = value
+        if key == "require_graph_shapes":
+            from pathlib import Path
+
+            expected = Path(value)
+        assert getattr(parsed, key) == expected
+        assert options.DEFAULTS[key] == getattr(native.parse_args([]), key)
+
+
+def test_native_serve_options_reject_response_ttl_without_its_cache():
+    if "--response-cache-ttl" not in engine.serve_flags():
+        pytest.skip("needs native response-cache serving options")
+    selected = options.validate({"response_cache_ttl": 90}, "fast")
+    with pytest.raises(ValueError, match="response-cache-ttl needs --response-cache-mb"):
+        options.check_combination(BF16, CUDA, selected, "fast")
+
+
+def test_engine_303_nondefault_options_are_unavailable_on_older_parsers(monkeypatch):
+    flags = engine.serve_flags()
+    values = {
+        "varloop_passes": 2,
+        "varloop_exit_tau": 0.5,
+        "fp8_experimental": "on",
+        "dual_reading": "prefix",
+        "response_cache_mb": 1.0,
+        "response_cache_ttl": 1.0,
+        "state_cache_dir": "/tmp/cache",
+        "state_cache_disk_gb": 1.0,
+        "state_cache_match": "whole",
+        "stall_exit": "on",
+        "require_graph_shapes": "/tmp/graph-shapes.json",
+    }
+    monkeypatch.setattr(options, "serve_flags", lambda: flags - {"--" + key.replace("_", "-") for key in values})
+    unavailable = options.unavailable_options()
+    for key, value in values.items():
+        assert key in unavailable
+        assert options.args({key: options.DEFAULTS[key]}) == []
+        with pytest.raises(ValueError, match=rf"load option {key}:"):
+            options.validate({key: value})
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("varloop_passes", True),
+        ("varloop_passes", 1.5),
+        ("varloop_passes", 0),
+        ("varloop_exit_tau", float("nan")),
+        ("varloop_exit_tau", float("inf")),
+        ("varloop_exit_tau", -0.1),
+        ("varloop_exit_tau", 1.1),
+        ("response_cache_mb", 0),
+        ("response_cache_mb", float("inf")),
+        ("response_cache_ttl", float("nan")),
+        ("state_cache_disk_gb", 0),
+        ("state_cache_disk_gb", True),
+    ],
+)
+def test_engine_303_numeric_serving_options_reject_invalid_values(key, value):
+    with pytest.raises(ValueError, match=key):
+        options.validate({key: value})
 
 
 def test_graph_budget_uses_selected_mode_and_numeric_boundaries():

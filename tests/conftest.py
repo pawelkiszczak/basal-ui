@@ -84,9 +84,13 @@ def child():
         "answers": {"q": {"type": "choice", "choice": "0", "probabilities": {"0": 0.8, "1": 0.2}, "confidence": 0.8}},
         "usage": {"latency_ms": 1.5},
     }
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    thread.start()
     yield server
     gate.set()
     server.discovery_gate.set()
+    if server.metrics_gate:
+        server.metrics_gate.set()
     server.shutdown()
     server.server_close()
+    thread.join()

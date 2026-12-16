@@ -100,7 +100,9 @@ def prepare(context, variant, media, options):
         assessment = dataclasses.replace(assessment, mode=merged["mode"] or "eager")
     elif merged["mode"]:
         mode = next(
-            m for m in load_options.available_modes(variant, current, assessment) if m["mode"] == merged["mode"]
+            m
+            for m in load_options.available_modes(variant, current, assessment, merged, local)
+            if m["mode"] == merged["mode"]
         )
         if not mode["available"]:
             raise ValueError(f"--mode {merged['mode']}: {mode['reason']}")
@@ -215,7 +217,18 @@ def full_status(context):
         "router_available": engine.feature("router"),
         "serving": context.gateway.status(),
         "inspect": context.inspector.state(),
-        "features": {name: engine.feature(name) for name in ("answer_sets", "conditional_questions", "rank")},
+        "features": {
+            name: engine.feature(name)
+            for name in (
+                "answer_sets",
+                "conditional_questions",
+                "rank",
+                "trace",
+                "per_question_errors",
+                "capabilities",
+                "multipart",
+            )
+        },
     }
 
 
@@ -237,6 +250,7 @@ def calibration_settings(context, variant):
 
 
 def resolve_shipped_calibration(context, variant, local_dir, assessment, active, mode, options):
+    from basal import prompt
     from basal.prompt import model_layout
     from basal.server import MODES
 
@@ -247,15 +261,28 @@ def resolve_shipped_calibration(context, variant, local_dir, assessment, active,
     quant = options.get("quant") or MODES[mode][1]
     preset, adapter_dir = options.get("vllm_preset"), options.get("adapter")
     layout = options.get("layout") or model_layout(local_dir)
-    path = calibration.shipped_file(local_dir, mode, preset, quant, layout, adapter_dir, options)
+    model_dual = getattr(prompt, "model_dual", None)
+    model_two_way = getattr(prompt, "model_two_way", None)
+    model_prefix_bidir = getattr(prompt, "model_prefix_bidir", None)
+    dual_config = model_dual(local_dir) if callable(model_dual) else None
+    dual = bool(
+        callable(model_two_way)
+        and callable(model_prefix_bidir)
+        and model_two_way(local_dir)
+        and model_prefix_bidir(local_dir)
+    )
+    prefix_layout = options.get("layout") or (dual_config or {}).get("layout") or layout if dual else None
+    main_layout = "canonical" if dual else layout
+    path = calibration.shipped_file(local_dir, mode, preset, quant, main_layout, adapter_dir, options)
     calibration_context = {
         "revision": options.get("revision") or variant.base_revision or "default",
         "mode": mode,
         "quant": quant,
         "preset": preset if mode == "vllm" else None,
-        "layout": layout,
+        "layout": main_layout,
         "adapter": adapter_dir,
         "active": active,
+        **({"dual": True, "prefix_layout": prefix_layout} if dual else {}),
     }
     return path, calibration_context
 
@@ -304,6 +331,8 @@ def downloaded(context, variant, *, revision=_REVISION_UNSPECIFIED, tolerate_inv
                 raise HTTPException(400, str(exc)) from exc
             options = load_options.validate(None, assessment.mode)
         revision = options.get("revision")
+    if revision is not None and not isinstance(revision, str):
+        raise HTTPException(400, "Invalid model revision")
     local_dir = catalog.is_downloaded(variant, context.settings.models_dir(), revision=revision)
     if not local_dir:
         raise HTTPException(400, f"download {variant.id} first")
@@ -318,11 +347,15 @@ def calibration_fit_settings(context, variant):
 
 
 def calibrations_response(context, variant):
-    from basal.prompt import model_layout
+    from types import SimpleNamespace
+
+    from basal import server
+    from basal.prompt import model_format, model_layout
 
     from .. import calibration
 
-    active, mode, options, active_path, _ = calibration_settings(context, variant)
+    active, mode, options, active_path, active_entry = calibration_settings(context, variant)
+    selected = context.settings.calibration_selection().get(variant.id)
     current = context.hardware_fn()
     assessment = catalog.assess(variant, current)
     try:
@@ -344,6 +377,69 @@ def calibrations_response(context, variant):
                 context, variant, local_dir, assessment, active, mode, options
             )
             shipped = {"file": str(path), "context": calibration_context}
+            prefix_layout = calibration_context.get("prefix_layout")
+            native_prefix = getattr(server, "prefix_calibration", None)
+            if (
+                calibration_context.get("dual")
+                and prefix_layout
+                and options.get("dual_reading") != "two-way"
+                and not selected
+                and callable(native_prefix)
+            ):
+                from basal.server import MODES, served_orders
+
+                kind, default_quant = MODES[calibration_context["mode"]][:2]
+                args = SimpleNamespace(orders=options.get("orders"), order_average=options.get("order_average"))
+                orders = (
+                    active_entry.get("orders")
+                    if isinstance(active_entry, dict) and active_entry.get("orders") is not None
+                    else served_orders(args, model_format(local_dir))
+                )
+                adapter_dir = calibration_context.get("adapter")
+                adapter = (
+                    SimpleNamespace(
+                        path=Path(adapter_dir).expanduser().resolve(),
+                        name=Path(adapter_dir).expanduser().name,
+                    )
+                    if adapter_dir
+                    else None
+                )
+                prefix_cal, prefix_path, native_warning = native_prefix(
+                    Path(local_dir),
+                    kind,
+                    calibration_context["quant"] or default_quant,
+                    orders,
+                    calibration_context.get("preset"),
+                    prefix_layout,
+                    adapter,
+                    **calibration.calibration_engine(options),
+                )
+                if prefix_path is not None:
+                    prefix_context = {**calibration_context, "layout": prefix_layout}
+                    prefix = {"file": str(prefix_path), "context": prefix_context}
+                    try:
+                        prefix.update(
+                            adapter_calibration_summary(
+                                context,
+                                calibration.summary(prefix_path),
+                                prefix_path,
+                                local_dir,
+                                prefix_context,
+                                variant.id,
+                                True,
+                            )
+                        )
+                    except (OSError, ValueError, TypeError) as exc:
+                        prefix["error"] = str(exc)
+                    prefix.update(
+                        temperature_per_prim=prefix_cal.get("temperature_per_prim"),
+                        thresholds=calibration.certified_table(prefix_cal),
+                        task_thresholds=prefix_cal.get("task_thresholds") or {},
+                        gates=prefix_cal.get("gates"),
+                    )
+                    if native_warning:
+                        prefix.update(warning=native_warning, thresholds={}, task_thresholds={}, gates={})
+                    shipped["prefix"] = prefix
             try:
                 shipped.update(
                     adapter_calibration_summary(
@@ -355,11 +451,12 @@ def calibrations_response(context, variant):
         except (OSError, ValueError, KeyError, AttributeError) as exc:
             shipped = {"error": str(exc)}
     files = calibration.listing(variant.id, context.settings, local_dir)
-    if local_dir and shipped and shipped.get("context", {}).get("adapter"):
+    shipped_context = shipped.get("context") if isinstance(shipped, dict) else None
+    if local_dir and isinstance(shipped_context, dict) and shipped_context.get("adapter"):
         for index, item in enumerate(files):
             try:
                 files[index] = adapter_calibration_summary(
-                    context, item, item["file"], local_dir, shipped["context"], variant.id
+                    context, item, item["file"], local_dir, shipped_context, variant.id
                 )
             except (OSError, ValueError, TypeError):
                 files[index] = {
@@ -369,9 +466,8 @@ def calibrations_response(context, variant):
                     "task_thresholds": {},
                     "gates": {},
                 }
-    selected = context.settings.calibration_selection().get(variant.id)
     selected_file = next((f for f in files if f["file"] == selected), None)
-    layout = (shipped or {}).get("context", {}).get("layout")
+    layout = shipped_context.get("layout") if isinstance(shipped_context, dict) else None
     mismatch = bool(selected_file and layout and selected_file.get("layout") and selected_file["layout"] != layout)
     return {
         "selected": selected,

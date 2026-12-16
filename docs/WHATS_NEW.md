@@ -6,8 +6,11 @@ This release adds model orchestration, scheduled inference, and new ways to buil
 
 ## Release validation
 
-- Run lint, the supported OS/Python/Engine unit matrix and a clean-wheel startup check on promotion PRs and release heads.
-- Require exact-commit CPU, MLX and CUDA qualification receipts before publication. Full real-model/browser suites retain skipped-path reasons; missing feature coverage, a newer failed qualification or an open release-blocking issue prevents publication.
+- Run the full application suite once per CI workflow and explicit Engine/host compatibility contracts in the remaining matrix cells, preserving the release cross-product.
+- Reuse a Chromium process with fresh per-test contexts and shorten fake-server shutdown waits without sharing mutable test state.
+- Qualify wheel and source packages once, bind their bytes to the accepted source and Engine, and reuse the exact bundle through an identical-tree promotion and publication.
+- Separate shared release checks from mandatory exact-commit CPU, MLX and CUDA proof; authenticate the common receipt and preserve skipped-path reasons, newer-failure precedence and release blockers.
+- Select only each CI job's dependency groups, install the chosen Engine without first installing the pin, and cache version-matched headless Chromium while still checking native libraries.
 - Include the API route modules in the wheel and source distribution so installed copies can start.
 - Wait for the current Decision or Batch result in browser qualification, and drain timed-out jobs before later tests use the shared app.
 - Run the full-context truncation check in FP32 on CPU with BF16 weights, keeping the same context and History checks.
@@ -33,6 +36,10 @@ This release adds model orchestration, scheduled inference, and new ways to buil
 
 ## Models and inference
 
+- Complete the Engine 3.0.3 core integration: advanced serving and cache controls, native LlamaGraph INT8 compatibility and explicit experimental recurrent FP8 opt-in.
+- Include optional Decision traces and per-question errors in the Playground and native API. Failed questions are shown as errors, never certified answers; nested extract-list values retain their source spans and an experimental warning.
+- Accept bounded native multipart uploads through the gateway and expose authenticated, model-scoped `/v1/capabilities`.
+- Report native model-weight identities and distinguish the main Shipped calibration from an optional prefix-reading calibration on dual-reading models.
 - Filter **All models** by name, download/load state, model compatibility, run availability and memory fit; clear all filters in one action. Setup and Unload use the shared secondary-action styling.
 - Show a translated, screen-reader-announced pending status during initial loading and foreground actions, including while sending a Decision. See the [English](images/loading-progress.png) and [Polish](images/loading-progress-pl.png) captures.
 - Create named escalation and Blend [Cascades](USAGE.md#cascades) from ready local models. Escalation supports an
@@ -80,9 +87,10 @@ This release adds model orchestration, scheduled inference, and new ways to buil
 
 ## Engine, calibration, and operations
 
-- Support Engine `>=2.4.1,<3.1` with a source pin of **3.0.3**. Capabilities are probed at runtime. Release CI covers
-  Engine 2.4.1, 2.5.0, 2.5.1, 2.6.0, 2.8.0 and 3.0.3 on Ubuntu and macOS. Other Engine versions admitted by
-  the range are outside this matrix.
+- Support Engine `>=2.4.1,<3.0.5` with a source pin of **3.0.3** (excluding Engine 3.0.5+, which removed `basal.facts`
+  and experimental task types; `basal_ui.inspect` guards `basal.facts` for unchecked runs). Capabilities are probed at
+  runtime. Release CI covers Engine 2.4.1, 2.5.0, 2.5.1, 2.6.0, 2.8.0 and 3.0.3 on Ubuntu and macOS. Other Engine
+  versions admitted by the range are outside this matrix.
 - Engine 3.x is published as `basal-engine` (2.x as `basal`): both are found, two Engine packages installed together
   are refused with the command that repairs it, and Engine add-ons install from either package.
 - Serve the two-way models of Engine 3.0 as trained: `basal-3.0` and `basal-omni-2.0` load with the MLX Metal
@@ -116,11 +124,9 @@ This release adds model orchestration, scheduled inference, and new ways to buil
   unified memory.
 - Show live host RAM, discrete GPU and Fleet model RSS on Dashboard; identify unavailable context and cache breakdowns
   without treating Engine context token limits as bytes or double-counting unified memory. LM Studio adds loaded model
-  identity from its local API and process RSS, including runtime overhead when the API is unavailable.
-  without treating Engine context token limits as bytes or double-counting unified memory. Show confirmed SGLang models
-  and process RSS, without treating KV-pool token counts or memory fractions as byte measurements.
+  identity from its local API and process RSS, including runtime overhead when the API is unavailable. Show confirmed
+  SGLang models and process RSS, without treating KV-pool token counts or memory fractions as byte measurements.
   [Live memory](USAGE.md#sglang-memory-observation)
-  without treating Engine context token limits as bytes or double-counting unified memory.
 - Add dated Dashboard traffic ranges with compact, persisted Decision aggregates and offline gaps. Keep lifetime Usage as
   the source of All time totals, and remember the existing 1-second refresh cadence or choose 2, 5, 15 or 30 seconds.
 - Harden private persistence and improve accuracy across traffic, model catalogs, hardware detection, History audio, and load-option validation.

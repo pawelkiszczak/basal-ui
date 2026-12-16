@@ -14,7 +14,7 @@ from packaging.version import InvalidVersion, Version
 ENGINE_REPO = "rkinas/basal"
 # every release basal-ui is tested with; CI runs each; the last is the pin
 TESTED_RELEASES = ("2.4.1", "2.5.0", "2.5.1", "2.6.0", "2.8.0", "3.0.3")
-SUPPORTED_RANGE = ">=2.4.1,<3.1"  # bump with TESTED_RELEASES
+SUPPORTED_RANGE = ">=2.4.1,<3.0.5"  # bump with TESTED_RELEASES; 3.0.5 removed basal.facts and task types
 SUPPORTED = SpecifierSet(SUPPORTED_RANGE)
 UNCHECKED_ENV = "BASAL_UI_ENGINE_UNCHECKED"
 PINNED_RELEASE = TESTED_RELEASES[-1]
@@ -109,6 +109,8 @@ def _parameter(module, attribute, name):
         target = importlib.import_module(module)
         for part in attribute.split("."):
             target = getattr(target, part)
+        if not callable(target):
+            return False
         return name in inspect.signature(target).parameters
     except (ImportError, AttributeError, TypeError, ValueError):
         return False
@@ -144,6 +146,15 @@ FEATURES = {
     "finetune": lambda: _spec("basal.finetune") is not None,
     "presets": lambda: _spec("basal.presets") is not None,
     "order_check": lambda: _spec("basal.ordercheck") is not None,
+    # Request interfaces are probed from Engine APIs, not release numbers.
+    "trace": lambda: _spec("basal.trace") is not None and _parameter("basal.server", "Server.respond", "body"),
+    "per_question_errors": lambda: _parameter("basal.server", "Server.decide_each", "body"),
+    "capabilities": lambda: callable(getattr(importlib.import_module("basal.server"), "capabilities_payload", None)),
+    "multipart": lambda: (
+        _spec("basal.request") is not None
+        and callable(getattr(importlib.import_module("basal.request"), "multipart_body", None))
+        and callable(getattr(importlib.import_module("basal.request"), "read_multipart", None))
+    ),
 }
 
 

@@ -2,6 +2,7 @@
 
 import threading
 from functools import partial
+from importlib import import_module
 
 import anyio
 from fastapi import APIRouter, Body, HTTPException, Request
@@ -106,7 +107,8 @@ def create_router(context: AppContext):
                 raise RuntimeError("inspection requests are still draining")
         except BaseException as exc:
             abort.set()
-            accepted_job.request_cancel("inspection replacement failed")
+            if accepted_job is not None:
+                accepted_job.request_cancel("inspection replacement failed")
             start_ready.set()
             with fleet.lock:
                 fleet.release(reservation)
@@ -141,8 +143,7 @@ def create_router(context: AppContext):
                 raise CodedError(400, "batch_preset_type", "preset must be a string")
             if not engine.feature("presets"):
                 raise CodedError(400, "batch_presets_unavailable", "Batch presets need Engine 2.5")
-            from basal.presets import names
-
+            names = import_module("basal.presets").names  # ty: ignore[missing-attribute] -- Engine dynamically re-exports presets.
             if preset not in names():
                 raise CodedError(
                     400,

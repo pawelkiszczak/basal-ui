@@ -13,6 +13,7 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from typing import cast
 
 import httpx
 
@@ -417,11 +418,14 @@ class Runner:
             command += ["--device", "cpu"]
         command += load_options.args(options, assessment.mode)
         think_log = options.get("think_log") or load_options.DEFAULTS["think_log"]
-        if options.get("think") and not Path(think_log).expanduser().is_absolute():
+        if options.get("think") and not Path(cast(str, think_log)).expanduser().is_absolute():
             # basal-serve resolves it against its working directory, basal-ui's: keep the vLLM log out of it
             logs = self.settings_mod.logs_dir()
             logs.mkdir(parents=True, exist_ok=True)
-            command += ["--think-log", str(logs / f"{v.id.replace('/', '--')}-{Path(think_log).name}")]
+            command += [
+                "--think-log",
+                str(logs / f"{v.id.replace('/', '--')}-{Path(cast(str, think_log)).name}"),
+            ]
         return command + list(extra_args)
 
     def _models_entry(self, media, base_url):
@@ -461,7 +465,9 @@ class Runner:
                     return
             revision = options.get("revision")
             path = (
-                Path(model_path) if model_path is not None else catalog.is_downloaded(v, cache_dir, revision=revision)
+                Path(model_path)
+                if model_path is not None
+                else catalog.is_downloaded(v, cast(Path, cache_dir), revision=revision)
             )
             with self.lock:
                 if gen != self.gen:
@@ -589,13 +595,13 @@ class Runner:
 
     _terminate = staticmethod(terminate)
 
-    def _url(self, path):
+    def _url(self: "Runner | CascadeRunner", path):
         with self.lock:
             if self.state != "ready":
                 raise RuntimeError(f"model {self.model} is not ready ({self.state})")
             return self.base_url + path
 
-    def read_timeout(self):
+    def read_timeout(self: "Runner | CascadeRunner"):
         deadline = self.options.get("request_timeout")
         return max(READ_TIMEOUT_S, deadline + ENGINE_TIMEOUT_MARGIN_S) if deadline else READ_TIMEOUT_S
 
@@ -629,7 +635,8 @@ class Runner:
         try:
             response = reply(await client.post(self._url("/v1/systemone"), json=child_body, timeout=timeout))
         except httpx.ReadTimeout as exc:
-            exc.basal_read_timeout = timeout.read
+            # httpx.ReadTimeout is a third-party exception; basal-ui attaches this optional request deadline.
+            exc.basal_read_timeout = timeout.read  # ty: ignore[missing-attribute]
             raise
         response.extensions["basal.inference"] = True
         return response
@@ -838,7 +845,8 @@ class CascadeRunner:
         try:
             response = await client.post(self._url("/v1/systemone"), json=child_body, timeout=timeout)
         except httpx.ReadTimeout as exc:
-            exc.basal_read_timeout = timeout.read
+            # httpx.ReadTimeout is a third-party exception; basal-ui attaches this optional request deadline.
+            exc.basal_read_timeout = timeout.read  # ty: ignore[missing-attribute]
             raise
         return self._reply(response, reply)
 
@@ -868,6 +876,7 @@ class ComparisonRunner:
         self.model_repo = None
         self.ready_at = time.time()
         self.est_memory_bytes, self.temporary, self.options = 0, False, {}
+        self.rss_bytes: int | None
         self.log, self.command = LogBuffer(), []
         self.update(entry, key)
 
@@ -1005,6 +1014,9 @@ class ComparisonRunner:
         return await asyncio.to_thread(self._reply, response, body)
 
 
+_Runner = Runner | CascadeRunner | ComparisonRunner
+
+
 class Fleet:
     """The loaded models (one Runner each, in load order), their shared downloads, logs, statistics and history."""
 
@@ -1014,7 +1026,7 @@ class Fleet:
         self.stats, self.history = stats, history
         self.internal_secret = os.environ.get("BASAL_UI_ADMIN_KEY") or secrets.token_urlsafe(32)
         self.lock = threading.RLock()
-        self.runners: dict[str, Runner] = {}
+        self.runners: dict[str, _Runner] = {}
         self.decision_servers: dict[str, dict] = {}
         self.logs: dict[str, LogBuffer] = {"basal-ui": LogBuffer()}
         self.engine_addon_installing = False
@@ -1038,7 +1050,7 @@ class Fleet:
         self.reserved: dict[str, int] = {}  # memory of models a job loads into basal-ui's own process
         self.reservation_replacements: dict[str, str] = {}
         self._lan_ip = None
-        self.retiring: dict[Runner, int | None] = {}  # unloaded runners whose child is still being terminated
+        self.retiring: dict[_Runner, int | None] = {}  # unloaded runners whose child is still being terminated
         self._rss_cache = (0.0, {})
         self.idle_unloads = {}
         self.idle_settings_generation = settings_mod.with_idle_unload_state(lambda _timeout, revision: revision)
@@ -1071,7 +1083,8 @@ class Fleet:
             server["polling"] = True
 
         def poll():
-            valid, entries, key = False, [], None
+            valid, key = False, None
+            entries: list[dict[str, object]] = []
             try:
                 try:
                     key = self.settings_mod.decision_secret(server_id)
@@ -1083,41 +1096,45 @@ class Fleet:
                         )
                         if response.status_code == 200:
                             payload = response.json()
-                            entries = payload.get("data", payload.get("models")) if isinstance(payload, dict) else None
-                            valid = isinstance(entries, list)
-                            if valid:
+                            candidates = (
+                                payload.get("data", payload.get("models")) if isinstance(payload, dict) else None
+                            )
+                            if isinstance(candidates, list):
                                 valid = all(
                                     isinstance(entry, dict)
                                     and isinstance(entry.get("id") or entry.get("name"), str)
                                     and bool(entry.get("id") or entry.get("name"))
-                                    for entry in entries
+                                    for entry in candidates
                                 )
-                            if not valid:
-                                entries = []
+                                if valid:
+                                    entries = [entry for entry in candidates if isinstance(entry, dict)]
                         elif response.status_code == 404 and server.get("decisions_url"):
                             entries, valid = [{"id": server["name"]}], True
-                    clean = []
+                    clean: list[dict[str, object]] = []
                     for entry in entries:
                         if not isinstance(entry, dict):
                             continue
                         name = entry.get("id") or entry.get("name")
                         if not isinstance(name, str) or not name:
                             continue
-                        model = {"id": name}
+                        model: dict[str, object] = {"id": name}
                         for field in ("modalities", "input_modalities"):
-                            if isinstance(entry.get(field), list):
-                                model[field] = [value for value in entry[field] if value in ("text", "image")]
-                        if type(entry.get("image")) is bool:
-                            model["image"] = entry["image"]
-                        if type(entry.get("max_options")) is int and entry["max_options"] > 0:
-                            model["max_options"] = entry["max_options"]
-                        if type(entry.get("memory_bytes")) in (int, float) and 0 <= entry["memory_bytes"] < float(
+                            modalities = entry.get(field)
+                            if isinstance(modalities, list):
+                                model[field] = [value for value in modalities if value in ("text", "image")]
+                        image = entry.get("image")
+                        if type(image) is bool:
+                            model["image"] = image
+                        max_options = entry.get("max_options")
+                        if type(max_options) is int and max_options > 0:
+                            model["max_options"] = max_options
+                        memory_bytes = entry.get("memory_bytes")
+                        if (type(memory_bytes) is int or type(memory_bytes) is float) and 0 <= memory_bytes < float(
                             "inf"
                         ):
-                            model["memory_bytes"] = entry["memory_bytes"]
+                            model["memory_bytes"] = memory_bytes
                         clean.append(model)
                     entries = clean
-
                 except (httpx.HTTPError, OSError, ValueError, TypeError):
                     valid, entries = False, []
                 with self.lock:
@@ -1136,7 +1153,7 @@ class Fleet:
                         for entry in entries:
                             name = f"comparison:{server_id}/{entry.get('id') or entry.get('name')}"
                             runner = self.runners.get(name)
-                            if runner is None:
+                            if not isinstance(runner, ComparisonRunner):
                                 self.runners[name] = ComparisonRunner(server, entry, key)
                             else:
                                 runner.update(entry, key)
@@ -1368,7 +1385,7 @@ class Fleet:
         for name, dependent, proc in stopped:
             self._finish_unload(name, dependent, proc)
         if existing is not None:
-            existing.unload()
+            cast(Runner | CascadeRunner, existing).unload()
         self.event("info", f"load requested: {model_id}{' with media' if media else ''}")
         return self.status()
 
@@ -1408,14 +1425,14 @@ class Fleet:
             with self.lock:
                 if self.stopping:
                     raise RuntimeError("model is unavailable during maintenance")
-                members = {}
+                members: dict[str, str] = {}
                 for level in spec["levels"]:
                     member = self.runners.get(level["model"])
                     if member is None or member.status()["state"] != "ready" or level["model"] in self.draining:
                         raise CascadeMemberNotLoaded(level["model"])
                     if not isinstance(member, Runner):
                         raise RuntimeError(f"cascade member {level['model']} must be a native model")
-                    members[level["model"]] = member.base_url
+                    members[level["model"]] = cast(str, member.base_url)
                 runner = CascadeRunner(spec, self.settings_mod, self.event)
                 self.runners[name] = runner
                 self.logs[name] = runner.log
@@ -1502,7 +1519,7 @@ class Fleet:
 
     def _detach_runner(self, model_id):
         # Caller holds the fleet lock; retiring memory stays reserved until termination finishes.
-        runner = self.runners.pop(model_id)
+        runner = cast(Runner | CascadeRunner, self.runners.pop(model_id))
         proc, est = runner.detach()
         self.retiring[runner] = est
         return runner, proc
@@ -1604,7 +1621,7 @@ class Fleet:
                         or revision != settings_generation
                         or runner.state != "ready"
                         or runner.last_used != last_used
-                        or now < max(runner.last_used, self.idle_settings_changed) + timeout * 60
+                        or now < max(cast(float, runner.last_used), self.idle_settings_changed) + timeout * 60
                         or type(health.get("running")) is not int
                         or health["running"] != 0
                         or type(health.get("queued")) is not int
@@ -1754,7 +1771,7 @@ class Fleet:
         state = runner.status()["state"]
         if state != "ready":
             raise RuntimeError(f"model {model_id} is not ready ({state})")
-        return runner
+        return cast(Runner, runner)
 
     def loaded_ids(self):
         with self.lock:
@@ -1774,7 +1791,7 @@ class Fleet:
                     ready.append((model, runner, None, None))
             return len(ready), [item for item in ready if isinstance(item[1], Runner) and item[3]]
 
-    def metrics_current(self, model, runner, generation, url):
+    def metrics_current(self, model, runner: Runner, generation, url):
         with self.lock, runner.lock:
             return (
                 self.runners.get(model) is runner
@@ -1977,8 +1994,9 @@ class Fleet:
                 response = runner.decide(strip_mcp_metadata(body), path)
             except httpx.HTTPError as exc:
                 error = httpx.RequestError("Comparison server request failed") if server is not None else exc
-                if isinstance(error, httpx.ReadTimeout):
-                    error.basal_read_timeout = runner.read_timeout()
+                if isinstance(error, httpx.ReadTimeout) and isinstance(runner, (Runner, CascadeRunner)):
+                    # httpx.ReadTimeout is a third-party exception; basal-ui attaches this optional deadline.
+                    error.basal_read_timeout = runner.read_timeout()  # ty: ignore[missing-attribute]
                 status, message, code = upstream_error(error)
                 self._record(
                     model_id,
@@ -2028,13 +2046,14 @@ class Fleet:
             with self.lease(model_id) as runner, self.answering(model_id, source, runner):
                 server = runner.server["name"] if isinstance(runner, ComparisonRunner) else None
                 t0 = time.perf_counter()
-                timeout = client.timeout if source == "benchmark" else None
+                timeout = cast(httpx.AsyncClient, client).timeout if source == "benchmark" else None
                 kwargs = {"timeout": timeout} if timeout is not None else {}
                 response = await runner.adecide(client, strip_mcp_metadata(body), path, **kwargs)
         except httpx.HTTPError as exc:
             error = httpx.RequestError("Comparison server request failed") if server is not None else exc
-            if isinstance(error, httpx.ReadTimeout):
-                error.basal_read_timeout = getattr(error, "basal_read_timeout", runner.read_timeout())
+            if isinstance(error, httpx.ReadTimeout) and isinstance(runner, (Runner, CascadeRunner)):
+                # httpx.ReadTimeout is a third-party exception; basal-ui attaches this optional deadline.
+                error.basal_read_timeout = getattr(error, "basal_read_timeout", runner.read_timeout())  # ty: ignore[missing-attribute]
             status, message, code = upstream_error(error)
             await self._arecord(
                 model_id,
@@ -2115,7 +2134,8 @@ def _byte_counter():
     bytes written ("Reconstructing", fed by every file, Xet or plain HTTP)."""
     from tqdm.auto import tqdm
 
-    class Counter(tqdm):
+    # tqdm.auto selects the synchronous or asyncio subclass for the running environment.
+    class Counter(tqdm):  # ty: ignore[unsupported-base]
         done = 0
 
         def __init__(self, *args, **kwargs):

@@ -1,5 +1,6 @@
 """Browser regressions for focus, ARIA state, and focus retention without model weights."""
 
+import json
 import socket
 import threading
 import time
@@ -14,7 +15,7 @@ sync_api = pytest.importorskip("playwright.sync_api")
 
 
 @pytest.fixture
-def accessibility_page(tmp_path, monkeypatch):
+def accessibility_page(tmp_path, monkeypatch, smoke_browser):
     monkeypatch.setenv("BASAL_UI_CONFIG", str(tmp_path / "settings.json"))
     settings.set_check_updates(False)
     settings.set_auto_load(False)
@@ -38,9 +39,8 @@ def accessibility_page(tmp_path, monkeypatch):
             time.sleep(0.05)
         assert server.started
         base = f"http://127.0.0.1:{sock.getsockname()[1]}"
-        with sync_api.sync_playwright() as playwright:
-            browser = playwright.chromium.launch()
-            context = browser.new_context(viewport={"width": 1280, "height": 900}, service_workers="block")
+        context = smoke_browser.new_context(viewport={"width": 1280, "height": 900}, service_workers="block")
+        try:
             context.route_web_socket("**/*", lambda ws: ws.close())
             context.route(
                 "**/*", lambda route: route.continue_() if route.request.url.startswith(base + "/") else route.abort()
@@ -78,11 +78,24 @@ def accessibility_page(tmp_path, monkeypatch):
                     json={"sources": [{"id": "basal-ui", "state": "running"}], "lines": [], "generation": "test"}
                 ),
             )
+            page.route(
+                "**/api/backends",
+                lambda route: route.fulfill(
+                    json={
+                        "backends": [],
+                        "tests": [],
+                        "environment": {"version": "test", "python": "test"},
+                        "hardware": {"device_name": "Test device"},
+                    }
+                ),
+            )
+            page.route("**/api/addons", lambda route: route.fulfill(json={"environment": {}, "extras": []}))
             page.goto(base + "/#api")
             page.locator("#connectTabs [data-connect]").first.wait_for()
+            page.wait_for_function("() => typeof initialLoading !== 'undefined' && !initialLoading")
             yield page
+        finally:
             context.close()
-            browser.close()
     finally:
         server.should_exit = True
         thread.join(20)
@@ -253,6 +266,7 @@ def test_mcp_checkbox_toggle_keeps_node_and_clears_name_clash(accessibility_page
 def test_backend_status_updates_keep_disclosures_and_focused_actions(accessibility_page):
     page = accessibility_page
     page.evaluate("showView('backends')")
+    page.wait_for_function("() => !document.querySelector('#refreshBackends').disabled")
     page.evaluate("""() => {
       ensureAddonSection();
       addonInventoryMarkup = null;
@@ -296,8 +310,6 @@ def test_element_box_selection_and_deletion_keep_focus_and_pressed_state(accessi
 def test_choice_editor_repeated_enter_keeps_moving_the_option(accessibility_page):
     page = accessibility_page
     page.evaluate("showView('playground')")
-    # the boot loads (settings, models, examples, status, serve) re-render the Playground: let them finish first
-    page.wait_for_function("() => typeof initialLoading !== 'undefined' && !initialLoading")
     page.evaluate(
         """() => {
           // No model is loaded in this harness: every status poll would disable the Playground form again.
@@ -422,3 +434,197 @@ def test_backend_same_shape_reorder_matches_setup_disclosures_by_id(accessibilit
       return [details('llama.cpp').open, details('MLX').open];
     }""")
     assert states == [True, False]
+
+
+def _core_playground(page, language="en"):
+    if language != "en":
+        page.evaluate("language => localStorage.setItem('basal-ui.lang', language)", language)
+        page.reload()
+        page.wait_for_function("() => !initialLoading")
+    status = page.evaluate("statusCache")
+    status["models"] = [
+        {
+            "id": key,
+            "state": "ready",
+            "kind": "model",
+            "mode": "eager",
+            "health": {"reachable": True, "running": 0, "queued": 0},
+            "entry": {},
+            "options": {},
+            "media": [],
+        }
+        for key in ("m1", "m2")
+    ]
+    page.route("**/api/status", lambda route: route.fulfill(json=status))
+    page.evaluate("refreshStatus()")
+    page.evaluate("showView('playground')")
+
+
+@pytest.mark.parametrize("language", ["en", "pl"])
+def test_partial_errors_and_trace_survive_builder_and_never_certify_errors(accessibility_page, language):
+    page = accessibility_page
+    _core_playground(page, language)
+    sent = []
+
+    def decide(route):
+        sent.append(route.request.post_data_json)
+        route.fulfill(
+            json={
+                "answers": {
+                    "good": {
+                        "type": "choice",
+                        "choice": "yes",
+                        "confidence": 0.9,
+                        "probabilities": {"yes": 0.9, "no": 0.1},
+                    },
+                    "bad": {"error": "<img src=x onerror=window.traceInjected=1>", "code": "INVALID_REQUEST"},
+                },
+                "trace": {
+                    "good": {
+                        "action": "answer",
+                        "reason": "<b>Native explanation</b>",
+                        "chosen": "yes",
+                        "threshold": 0.8,
+                        "candidates": ["yes", "no"],
+                        "probabilities": {"yes": 0.9, "no": 0.1},
+                    },
+                    "bad": {"action": "error", "reason": "The question is invalid"},
+                },
+                "usage": {"questions": 2, "errors": ["bad"]},
+            }
+        )
+
+    page.route("**/api/decide", decide)
+    request = {
+        "state": "Test state",
+        "trace": True,
+        "errors": "per_question",
+        "questions": {
+            "good": {"type": "choice", "instructions": "Choose", "criteria": {"yes": "Yes", "no": "No"}},
+            "bad": {"type": "choice", "instructions": "Invalid", "criteria": {"one": "Only one"}},
+        },
+    }
+    page.locator(".request-settings > summary").click()
+    page.locator("#editJsonToggle").check()
+    page.locator("#requestJson").fill(json.dumps(request))
+    if not page.locator(".request-settings").evaluate("node => node.open"):
+        page.locator(".request-settings > summary").click()
+    page.locator("#editJsonToggle").uncheck()
+    assert not page.locator("#editJsonToggle").is_checked()
+    assert page.locator("#traceToggle").is_checked()
+    assert page.locator("#perQuestionErrorsToggle").is_checked()
+    page.locator(".request-settings > summary").click()
+    page.locator("#sendButton").click()
+    error = page.locator("#results .answer").filter(has=page.locator("h3", has_text="bad"))
+    sync_api.expect(error).to_contain_text("Błąd pytania" if language == "pl" else "Question error")
+    assert error.locator(".dt-evidence").count() == 0
+    assert error.locator(".chips.safety").count() == 0
+    assert page.evaluate("window.traceInjected") is None
+    trace = page.locator("#results .dt-trace").first
+    trace.locator("summary").click()
+    sync_api.expect(trace).to_contain_text("<b>Native explanation</b>")
+    sync_api.expect(trace).to_contain_text("90.0%")
+    sync_api.expect(trace).to_contain_text("80.0%")
+    assert trace.locator("b").count() == 0
+    assert sent[0]["trace"] is True
+    assert sent[0]["errors"] == "per_question"
+    assert sent[0]["questions"]["bad"]["criteria"] == {"one": "Only one"}
+    page.locator("#generateRequestCode").click()
+    page.locator("#request-code-openai").click()
+    sync_api.expect(page.locator("#requestCodeNote")).to_contain_text("System One")
+    assert page.locator("#copyRequestCode").is_disabled()
+    page.keyboard.press("Escape")
+    selectors = page.locator("#decisionCompare .dt-model")
+    selectors.nth(0).select_option("m1")
+    selectors.nth(1).select_option("m2")
+    page.locator("#dt-run").click()
+    sync_api.expect(page.locator("#decisionCompare .dt-answer:has(.error-box)")).to_have_count(2)
+    assert {request["model"] for request in sent[1:]} == {"m1", "m2"}
+    assert all(request["trace"] is True and request["errors"] == "per_question" for request in sent)
+    assert page.locator("#decisionCompare .dt-answer:has(.error-box) .dt-safety").count() == 0
+
+
+def test_request_features_disable_without_dropping_json_and_fit_narrow_view(accessibility_page):
+    page = accessibility_page
+    _core_playground(page)
+    status = page.evaluate("statusCache")
+    status["features"].update(trace=False, per_question_errors=False)
+    page.route("**/api/status", lambda route: route.fulfill(json=status))
+    page.evaluate("refreshStatus()")
+    page.set_viewport_size({"width": 320, "height": 740})
+    page.locator(".request-settings > summary").click()
+    assert page.locator("#traceToggle").is_disabled()
+    assert page.locator("#perQuestionErrorsToggle").is_disabled()
+    sync_api.expect(page.locator("#traceOptionReason")).to_be_visible()
+    sync_api.expect(page.locator("#perQuestionErrorsReason")).to_be_visible()
+    box = page.locator(".request-settings-content").bounding_box()
+    assert box["x"] >= 0 and box["x"] + box["width"] <= 320
+    page.locator("#editJsonToggle").check()
+    request = {
+        "state": "s",
+        "questions": {"q": {"type": "choice", "instructions": "q", "criteria": ["a", "b"]}},
+        "trace": False,
+        "errors": "request",
+    }
+    page.locator("#requestJson").fill(json.dumps(request))
+    if not page.locator(".request-settings").evaluate("node => node.open"):
+        page.locator(".request-settings > summary").click()
+    page.locator("#editJsonToggle").uncheck()
+    restored = page.evaluate("buildRequest()")
+    assert restored["trace"] is False
+    assert restored["errors"] == "request"
+
+
+def test_extract_list_fields_retain_absolute_source_spans(accessibility_page):
+    page = accessibility_page
+    _core_playground(page)
+    page.evaluate("""() => {
+      const request = {model:'m1', state:'Apple 12', questions:{invoice:{type:'extract'}}};
+      const answer = {type:'extract', data:{items:[{name:'Apple'}]}, fields:{
+        items:{source:'list', value:[{name:'Apple'}], confidence:.8, automated:{'0.05':null},
+          items:[{start:0,end:8,text:'Apple 12',probability:.9,fields:{
+            name:{source:'span',value:'Apple',start:0,end:5,confidence:.9}
+          }}]}
+      }};
+      renderResults({answers:{invoice:answer}}, request, []);
+    }""")
+    sync_api.expect(page.locator("#results")).to_contain_text("items[0].name")
+    sync_api.expect(page.locator("#results .source mark")).to_have_text("Apple")
+    assert page.locator("#results .source").inner_text() == "Apple 12"
+    sync_api.expect(page.locator("#results")).to_contain_text("List extraction is experimental")
+
+
+def test_serving_opt_in_updates_modes_and_stall_words_survive_save(accessibility_page):
+    page = accessibility_page
+    data = page.evaluate("api('/api/models/options?id=mini')")
+    fp8 = next(row for row in data["modes"] if row["mode"] == "fp8")
+    fp8.update(
+        available=False,
+        requires_fp8_experimental=True,
+        reason="Experimental FP8 needs opt-in for this model shape.",
+        reason_code="",
+        reason_params={},
+    )
+    page.route("**/api/models/options?id=mini", lambda route: route.fulfill(json=data))
+    page.evaluate("openLoadOptions('mini', false, 'save')")
+    radio = page.locator("#optionsForm input[name=optMode][value=fp8]")
+    assert radio.is_disabled()
+    page.locator('details[data-section="Quantization"] > summary').click()
+    page.locator("#opt-fp8_experimental").select_option("on")
+    sync_api.expect(radio).to_be_enabled()
+    assert page.locator("#optionsForm input[name=optMode][value=nvfp4]").is_disabled()
+    page.locator("#opt-fp8_experimental").select_option("off")
+    sync_api.expect(radio).to_be_disabled()
+    page.locator('details[data-section="Caching"] > summary').click()
+    assert page.locator("#opt-state_cache_match option[value=whole]").is_disabled()
+    page.locator("#opt-response_cache_mb").fill("16")
+    page.locator("#opt-response_cache_ttl").fill("2")
+    page.locator('details[data-section="Server limits"] > summary').click()
+    page.locator("#opt-stall_s").fill("off")
+    page.unroute("**/api/models/options?id=mini")
+    page.locator("#optionsApply").click()
+    sync_api.expect(page.locator("#loadOptions")).not_to_be_visible()
+    page.evaluate("openLoadOptions('mini', false, 'save')")
+    sync_api.expect(page.locator("#opt-stall_s")).to_have_value("off")
+    sync_api.expect(page.locator("#opt-response_cache_mb")).to_have_value("16")
+    sync_api.expect(page.locator("#opt-response_cache_ttl")).to_have_value("2")
