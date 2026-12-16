@@ -87,9 +87,10 @@ This release adds model orchestration, scheduled inference, and new ways to buil
 
 ## Engine, calibration, and operations
 
-- Support Engine `>=2.4.1,<3.1` with a source pin of **3.0.3**. Capabilities are probed at runtime. Release CI covers
-  Engine 2.4.1, 2.5.0, 2.5.1, 2.6.0, 2.8.0 and 3.0.3 on Ubuntu and macOS. Other Engine versions admitted by
-  the range are outside this matrix.
+- Support Engine `>=2.4.1,<3.0.5` with a source pin of **3.0.3** (excluding Engine 3.0.5+, which removed `basal.facts`
+  and experimental task types; `basal_ui.inspect` guards `basal.facts` for unchecked runs). Capabilities are probed at
+  runtime. Release CI covers Engine 2.4.1, 2.5.0, 2.5.1, 2.6.0, 2.8.0 and 3.0.3 on Ubuntu and macOS. Other Engine
+  versions admitted by the range are outside this matrix.
 - Engine 3.x is published as `basal-engine` (2.x as `basal`): both are found, two Engine packages installed together
   are refused with the command that repairs it, and Engine add-ons install from either package.
 - Serve the two-way models of Engine 3.0 as trained: `basal-3.0` and `basal-omni-2.0` load with the MLX Metal
@@ -123,11 +124,9 @@ This release adds model orchestration, scheduled inference, and new ways to buil
   unified memory.
 - Show live host RAM, discrete GPU and Fleet model RSS on Dashboard; identify unavailable context and cache breakdowns
   without treating Engine context token limits as bytes or double-counting unified memory. LM Studio adds loaded model
-  identity from its local API and process RSS, including runtime overhead when the API is unavailable.
-  without treating Engine context token limits as bytes or double-counting unified memory. Show confirmed SGLang models
-  and process RSS, without treating KV-pool token counts or memory fractions as byte measurements.
+  identity from its local API and process RSS, including runtime overhead when the API is unavailable. Show confirmed
+  SGLang models and process RSS, without treating KV-pool token counts or memory fractions as byte measurements.
   [Live memory](USAGE.md#sglang-memory-observation)
-  without treating Engine context token limits as bytes or double-counting unified memory.
 - Add dated Dashboard traffic ranges with compact, persisted Decision aggregates and offline gaps. Keep lifetime Usage as
   the source of All time totals, and remember the existing 1-second refresh cadence or choose 2, 5, 15 or 30 seconds.
 - Harden private persistence and improve accuracy across traffic, model catalogs, hardware detection, History audio, and load-option validation.

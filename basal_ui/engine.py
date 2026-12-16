@@ -14,7 +14,7 @@ from packaging.version import InvalidVersion, Version
 ENGINE_REPO = "rkinas/basal"
 # every release basal-ui is tested with; CI runs each; the last is the pin
 TESTED_RELEASES = ("2.4.1", "2.5.0", "2.5.1", "2.6.0", "2.8.0", "3.0.3")
-SUPPORTED_RANGE = ">=2.4.1,<3.1"  # bump with TESTED_RELEASES
+SUPPORTED_RANGE = ">=2.4.1,<3.0.5"  # bump with TESTED_RELEASES; 3.0.5 removed basal.facts and task types
 SUPPORTED = SpecifierSet(SUPPORTED_RANGE)
 UNCHECKED_ENV = "BASAL_UI_ENGINE_UNCHECKED"
 PINNED_RELEASE = TESTED_RELEASES[-1]
