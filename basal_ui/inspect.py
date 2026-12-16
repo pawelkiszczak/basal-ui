@@ -14,12 +14,18 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import TypedDict, cast
 
-from basal.facts import inject as inject_facts
 from basal.server import http_status
 from basal.viz import Explainer, compare_served
 
 from .engine import feature
 from .jobs import Cancelled
+
+try:
+    from basal.facts import inject as _inject_facts
+except ImportError:
+    _inject_facts = None
+
+inject_facts: Callable[[str], str] | None = _inject_facts
 
 VIZ_PAGE = Path(__file__).parent / "static" / "viz.html"
 
@@ -27,7 +33,7 @@ VIZ_PAGE = Path(__file__).parent / "static" / "viz.html"
 def explained(body):
     """The request basal-viz explains: with "facts": "auto" its state carries the computed facts, as basal-serve reads
     it (basal-viz 2.4.1 explains the state without them; 2.5.0 injects them itself, so the request goes with "off")."""
-    if not isinstance(body, dict) or body.get("facts") != "auto":
+    if not isinstance(body, dict) or body.get("facts") != "auto" or inject_facts is None:
         return body
     state = body.get("state")
     return {

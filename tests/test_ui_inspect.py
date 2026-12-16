@@ -941,3 +941,9 @@ def test_inspector_cancellation_during_progress_skips_construction(client, monke
     assert constructed == []
     assert client.get("/api/inspect").json()["state"] == "idle"
     assert client.fleet.reserved == {}
+
+
+def test_explained_leaves_body_unchanged_when_basal_facts_is_absent(monkeypatch):
+    body = {"state": "2026-12-16", "facts": "auto", "questions": {}}
+    monkeypatch.setattr(inspect, "inject_facts", None)
+    assert inspect.explained(body) is body
