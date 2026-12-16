@@ -19,7 +19,7 @@ import sys
 import wave
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont  # ty: ignore[import-not-found]  # Pillow is only needed to generate assets.
 
 HERE = Path(__file__).resolve().parent
 FONT = Path(__file__).resolve().parents[2] / "static" / "fonts" / "manrope.ttf"

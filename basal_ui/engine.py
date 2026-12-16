@@ -109,6 +109,8 @@ def _parameter(module, attribute, name):
         target = importlib.import_module(module)
         for part in attribute.split("."):
             target = getattr(target, part)
+        if not callable(target):
+            return False
         return name in inspect.signature(target).parameters
     except (ImportError, AttributeError, TypeError, ValueError):
         return False

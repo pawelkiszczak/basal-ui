@@ -304,6 +304,8 @@ def downloaded(context, variant, *, revision=_REVISION_UNSPECIFIED, tolerate_inv
                 raise HTTPException(400, str(exc)) from exc
             options = load_options.validate(None, assessment.mode)
         revision = options.get("revision")
+    if revision is not None and not isinstance(revision, str):
+        raise HTTPException(400, "Invalid model revision")
     local_dir = catalog.is_downloaded(variant, context.settings.models_dir(), revision=revision)
     if not local_dir:
         raise HTTPException(400, f"download {variant.id} first")
@@ -355,11 +357,12 @@ def calibrations_response(context, variant):
         except (OSError, ValueError, KeyError, AttributeError) as exc:
             shipped = {"error": str(exc)}
     files = calibration.listing(variant.id, context.settings, local_dir)
-    if local_dir and shipped and shipped.get("context", {}).get("adapter"):
+    shipped_context = shipped.get("context") if isinstance(shipped, dict) else None
+    if local_dir and isinstance(shipped_context, dict) and shipped_context.get("adapter"):
         for index, item in enumerate(files):
             try:
                 files[index] = adapter_calibration_summary(
-                    context, item, item["file"], local_dir, shipped["context"], variant.id
+                    context, item, item["file"], local_dir, shipped_context, variant.id
                 )
             except (OSError, ValueError, TypeError):
                 files[index] = {
@@ -371,7 +374,7 @@ def calibrations_response(context, variant):
                 }
     selected = context.settings.calibration_selection().get(variant.id)
     selected_file = next((f for f in files if f["file"] == selected), None)
-    layout = (shipped or {}).get("context", {}).get("layout")
+    layout = shipped_context.get("layout") if isinstance(shipped_context, dict) else None
     mismatch = bool(selected_file and layout and selected_file.get("layout") and selected_file["layout"] != layout)
     return {
         "selected": selected,

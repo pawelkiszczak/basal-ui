@@ -53,15 +53,23 @@ For the recording test, install the Engine media extra and make an audio-capable
 
 ## Commit-bound release qualification
 
-`make e2e` remains useful for development. For release evidence, use `make release-gate` from a clean checkout
-with the pinned Engine, Chromium and already cached models. It runs the full lint, unit, E2E and clean-package
-checks without pytest filtering or automatic model downloads. Keep the output outside the checkout.
+`make e2e` remains useful for development. Release qualification separates common acceptance from native-device
+proof. Start from a clean checkout with the pinned Engine and outputs outside the checkout. Obtain the accepted
+CI `release-package` artifact, retaining its `dist/`, `package-smoke.json` and `release-manifest.json`.
 
 ```bash
-make release-gate ARGS='--profile mlx --output /tmp/basal-gate-mlx'
+make release-common ARGS='--dist /tmp/release-package/dist --package-report /tmp/release-package/package-smoke.json --manifest /tmp/release-package/release-manifest.json --output /tmp/basal-common'
+make release-submit ARGS='--report /tmp/basal-common/report.json --repo pawelkiszczak/basal-ui'
+make release-gate ARGS='--profile mlx --common-report /tmp/basal-common/report.json --output /tmp/basal-gate-mlx'
 make release-submit ARGS='--report /tmp/basal-gate-mlx/report.json --repo pawelkiszczak/basal-ui'
 make release-verify ARGS='--commit COMMIT_SHA --repo pawelkiszczak/basal-ui --branch stage'
 ```
+
+Common qualification runs lint, format, ty, the full unit suite and model-free toast/accessibility browser cases
+once and verifies the prebuilt distributions. Each hardware profile runs the remaining E2E cases, without repeating
+those common checks. Schema-2 receipts explicitly bind all profiles to the same authenticated common receipt.
+Common evidence is reusable across identical repository/tree/Engine identities; native proofs remain exact-commit.
+The publication workflow verifies the accepted artifact bytes instead of rebuilding them.
 
 CPU, MLX and CUDA are separate mandatory qualifications. The native proof uses an explicit real device and
 Execution mode, a real Decision and snapshot revision, and verifies child cleanup. The new Attach and fine-tuning
@@ -75,9 +83,9 @@ test IDs and reasons. Publication requires every collected E2E case to pass on a
 Only conditional kept-threshold, Thinking/vLLM and CUDA fast-exit cases can remain uncovered with an explicit
 nonempty waiver; missing Attach, fine-tuning or native-device evidence cannot be waived.
 
-Submit receipts through the authenticated GitHub CLI. `release/e2e/cpu`, `release/e2e/mlx` and `release/e2e/cuda`
-statuses are commit-bound operator attestations. Publication rejects missing or stale-commit receipts and a
-newer failed qualification, and also checks exact-commit release CI and open `release-blocker` issues.
+Submit receipts through the authenticated GitHub CLI. `release/common` and `release/e2e/{cpu,mlx,cuda}` statuses
+are operator attestations. Publication rejects missing, mismatched or superseded receipts, a newer failed/pending
+common qualification, changed artifact digests, missing exact-commit CI and open `release-blocker` issues.
 See [the release procedure](../CONTRIBUTING.md#local-qualification-and-publication-gates).
 
 ## What is tested

@@ -9,8 +9,10 @@ import json
 import logging
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
+from typing import TypedDict, cast
 
 from basal.facts import inject as inject_facts
 from basal.server import http_status
@@ -169,18 +171,31 @@ def device(hw) -> str:
     return "mps" if hw.platform == "apple" else "cuda" if hw.platform == "cuda" else "cpu"
 
 
+class InspectionSession(TypedDict):
+    stopped: asyncio.Event
+    inflight: int
+    forwards: int
+    forwards_done: threading.Event
+    exited: bool
+    released: bool
+    idle: threading.Event
+    on_exit: Callable[[], None] | None
+
+
 class Inspector:
     """At most one Explainer; its basal-serve batching loop (Server.worker) runs on basal-ui's event loop, which the
     page's /viz/api/explain awaits on."""
 
     def __init__(self):
         self.ex, self.model, self.state_name, self.error, self.calibration = None, None, "idle", None, None
-        self.loop, self.worker, self.gen = None, None, 0
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.worker: asyncio.Task | None = None
+        self.gen = 0
         self.lock = threading.RLock()
         self.worker_done = threading.Event()
         self.worker_done.set()
-        self.ex_generation = None
-        self.session = None
+        self.ex_generation: int | None = None
+        self.session: InspectionSession | None = None
         self.explain_requests = 0
         self.workers_active = 0
         self.forward_requests = 0
@@ -239,9 +254,10 @@ class Inspector:
                         self.model, self.state_name, self.error, self.calibration = None, "idle", None, None
                     return False
                 ex.name = ex.info["model"] = variant.id
-                ex._explain_lock = asyncio.Lock()
-                ex._generation = gen
-                session = {
+                # basal-viz's Explainer intentionally accepts engine-owned attributes at runtime.
+                ex._explain_lock = asyncio.Lock()  # ty: ignore[missing-attribute]
+                ex._generation = gen  # ty: ignore[missing-attribute]
+                session: InspectionSession = {
                     "stopped": asyncio.Event(),
                     "inflight": 0,
                     "forwards": 0,
@@ -249,11 +265,11 @@ class Inspector:
                     "exited": False,
                     "released": False,
                     "idle": threading.Event(),  # set once the session exited and nothing is in flight
+                    "on_exit": on_exit,
                 }
                 session["forwards_done"].set()
-                session["on_exit"] = on_exit
-                ex._session = session
-                ex._inspector = self
+                ex._session = session  # ty: ignore[missing-attribute]
+                ex._inspector = self  # ty: ignore[missing-attribute]
                 forward = getattr(ex.srv, "forward", None)
                 if forward is not None:
 
@@ -296,24 +312,26 @@ class Inspector:
                     finally:
                         completion.set()
 
+                loop = cast(asyncio.AbstractEventLoop, self.loop)  # bind() runs before inspection jobs are started
+                worker = loop.create_task(ex.srv.worker())
                 self.worker_done = completion
-                self.worker = self.loop.create_task(ex.srv.worker())
+                self.worker = worker
                 self.workers_active += 1
-                self.worker.add_done_callback(finished)
+                worker.add_done_callback(finished)
                 self.ex = ex
                 self.ex_generation = gen
                 self.session = session
                 self.model, self.state_name, self.error, self.calibration = variant.id, "ready", None, calibration
                 return True
 
-        startup = None
         try:
             with self.lock:
                 if gen != self.gen or job.cancel.is_set():
                     raise Cancelled()
                 startup = start_worker()
+                loop = cast(asyncio.AbstractEventLoop, self.loop)  # bind() runs before inspection jobs are started
             try:
-                future = asyncio.run_coroutine_threadsafe(startup, self.loop)
+                future = asyncio.run_coroutine_threadsafe(startup, loop)
             except BaseException:
                 startup.close()
                 raise
@@ -432,14 +450,16 @@ class Inspector:
             done = self.worker_done
             session, self.session = self.session, None
             self.free_after_explains = True
-            if session is not None and self.loop is not None:
-                self.loop.call_soon_threadsafe(session["stopped"].set)
+            loop = self.loop
+            if session is not None and loop is not None:
+                loop.call_soon_threadsafe(session["stopped"].set)
             if self.ex is not None:
-                self.ex._generation = -1
+                # basal-viz's Explainer intentionally accepts this engine-owned runtime attribute.
+                self.ex._generation = -1  # type: ignore[missing-attribute]
             self.ex, self.model, self.state_name, self.error, self.calibration = None, None, "idle", None, None
             self.ex_generation = None
             if worker is not None:
-                self.loop.call_soon_threadsafe(worker.cancel)
+                cast(asyncio.AbstractEventLoop, loop).call_soon_threadsafe(worker.cancel)
         exited = worker is None or done.wait(timeout=max(0, deadline - time.monotonic()))
         if session is not None:
             session["forwards_done"].wait(timeout=max(0, deadline - time.monotonic()))

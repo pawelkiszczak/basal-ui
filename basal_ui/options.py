@@ -810,7 +810,12 @@ def check_combination(v, hw, options, default_mode, media=False):
         )
         # 2.5.1 serves it with --long-lane-gdn on (its bf16 answers agree with float32 a little less often than
         # eager's); on 2.4.1 validate() refuses the option itself, so the gate here keeps its meaning
-        if not reason and native.long_lane == "on" and getattr(native, "long_lane_gdn", "off") != "on":
+        if (
+            not reason
+            and native is not None
+            and native.long_lane == "on"
+            and getattr(native, "long_lane_gdn", "off") != "on"
+        ):
             reason = OPTION_TEMPLATES["reason_long_lane"]
         if reason:
             raise ValueError(reason)

@@ -24,6 +24,19 @@ def pytest_collection_modifyitems(config, items):
 
 
 @pytest.fixture(scope="session")
+def smoke_browser():
+    """Share Chromium's process across model-free smoke tests."""
+    from playwright.sync_api import sync_playwright
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+        try:
+            yield browser
+        finally:
+            browser.close()
+
+
+@pytest.fixture(scope="session")
 def ui(tmp_path_factory):
     app = UI(tmp_path_factory.mktemp("basal-ui")).start()
     yield app

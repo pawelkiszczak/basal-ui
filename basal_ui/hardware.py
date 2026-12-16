@@ -63,16 +63,21 @@ def _available_bytes() -> int | None:
             return memory[1] if memory else None
         if sys.platform == "darwin":
             stats = subprocess.check_output(["vm_stat"], text=True, timeout=5)
-            page_size = int(re.search(r"page size of (\d+) bytes", stats).group(1))
-            pages = {
-                name: int(re.search(rf"^{name}:\s+(\d+)\.", stats, re.MULTILINE).group(1))
-                for name in ("Pages free", "Pages inactive", "Pages speculative")
-            }
+            match = re.search(r"page size of (\d+) bytes", stats)
+            if match is None:
+                return None
+            page_size = int(match.group(1))
+            pages = {}
+            for name in ("Pages free", "Pages inactive", "Pages speculative"):
+                match = re.search(rf"^{name}:\s+(\d+)\.", stats, re.MULTILINE)
+                if match is None:
+                    return None
+                pages[name] = int(match.group(1))
             return sum(pages.values()) * page_size
         if sys.platform.startswith("linux"):
             with open("/proc/meminfo", encoding="utf-8") as meminfo:
                 available = re.search(r"^MemAvailable:\s+(\d+) kB$", meminfo.read(), re.MULTILINE)
-            return int(available.group(1)) * 1024
+            return int(available.group(1)) * 1024 if available is not None else None
     except Exception:  # noqa: BLE001 — hardware probing is best-effort
         return None
     return None
@@ -141,7 +146,7 @@ def _static() -> Hardware:
         pass
     if sys.platform == "darwin" and host_platform.machine() == "arm64":
         try:
-            import mlx.core as mx
+            import mlx.core as mx  # ty: ignore[import-not-found]  # MLX is optional outside Apple Silicon installs.
 
             info = mx.device_info()
             name = info.get("device_name", "Apple Silicon")
@@ -193,7 +198,7 @@ def free_engine_memory() -> None:
     except Exception:  # noqa: BLE001 — the runtime may be unavailable or its driver may have failed
         pass
     try:
-        import mlx.core as mx
+        import mlx.core as mx  # ty: ignore[import-not-found]  # MLX is optional outside Apple Silicon installs.
 
         mx.clear_cache()
     except Exception:  # noqa: BLE001 — MLX is optional and may fail while clearing the cache

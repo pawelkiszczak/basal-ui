@@ -25,7 +25,8 @@ class ApiKeys:
             stat = os.stat(self.path)
             signature = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
             now = time.monotonic()
-            if signature == self._signature and now - self._loaded_at <= 2:
+            loaded_at = self._loaded_at
+            if signature == self._signature and loaded_at is not None and now - loaded_at <= 2:
                 return self._records
             with open(self.path, encoding="utf-8") as f:
                 data = json.load(f)

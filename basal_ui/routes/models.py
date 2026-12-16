@@ -210,11 +210,11 @@ def create_router(context: AppContext):
             try:
                 settings_mod.remove_attached(model_id)
             except BaseException:
-                if staged is not None:
+                if staged is not None and stage_dir is not None:
                     staged.rename(out_dir)
                     stage_dir.rmdir()
                 raise
-        if staged is not None:
+        if staged is not None and stage_dir is not None:
             try:
                 freed = sum(p.stat().st_size for p in staged.rglob("*") if not p.is_symlink() and p.is_file())
                 shutil.rmtree(stage_dir)
@@ -277,7 +277,9 @@ def create_router(context: AppContext):
                 )
             needed = int(variant.weights_bytes * 1.2) + overhead
             if mode in ("vllm", "sglang"):
-                needed = max(needed, int(current_hw.memory_bytes * load_options.DEFAULTS["gpu_memory"]))
+                gpu_memory = load_options.DEFAULTS["gpu_memory"]
+                assert isinstance(gpu_memory, (int, float))
+                needed = max(needed, int(current_hw.memory_bytes * gpu_memory))
             return dataclasses.replace(
                 estimate,
                 runnable=True,

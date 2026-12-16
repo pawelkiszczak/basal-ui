@@ -205,7 +205,11 @@ def snapshot(fleet, providers, hardware_fn=hardware.detect, include_models=True)
     # Measured zero needs no shared basis.
     measured = [runtime for runtime in runtimes if runtime["process_bytes"]]
     other = (
-        max(0, host["ram_used"] - sum(runtime["process_bytes"] for runtime in measured))
+        max(
+            0,
+            host["ram_used"]
+            - sum(value for runtime in measured if isinstance((value := runtime["process_bytes"]), int)),
+        )
         if host["ram_used"] is not None
         and all(runtime["process_bytes"] is not None for runtime in runtimes)
         and all(runtime["accounting"] == host["accounting"] for runtime in measured)
