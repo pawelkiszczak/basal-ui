@@ -106,21 +106,50 @@ def build_app(fleet, stats, keys=None, cors_origins=(), mcp=False, host="127.0.0
 
     async def forward(request):
         path = request.url.path
-        media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-        if media_type != "application/json":
-            return error(path, 415, "Content-Type must be application/json", "UNSUPPORTED_MEDIA_TYPE")
+        content_type = request.headers.get("content-type", "")
+        media_type = content_type.split(";", 1)[0].strip().lower()
+        multipart = media_type == "multipart/form-data"
+        if not multipart and media_type != "application/json":
+            return error(
+                path, 415, "Content-Type must be application/json or multipart/form-data", "UNSUPPORTED_MEDIA_TYPE"
+            )
+        if multipart and (path not in SYSTEMONE or not feature("multipart")):
+            return error(path, 415, "multipart/form-data is not supported on this route", "UNSUPPORTED_MEDIA_TYPE")
         raw = bytearray()
         try:
             async for chunk in request.stream():
-                raw += chunk
+                raw.extend(chunk)
                 if len(raw) > MAX_BODY_BYTES:
                     return error(
                         path, 413, f"request body exceeds {MAX_BODY_BYTES // 1024**2} MiB", "REQUEST_TOO_LARGE"
                     )
         except ClientDisconnect:
             return Response(status_code=499)
+        from basal.prompt import RequestError
+
         try:
-            body = json.loads(raw)
+            if multipart:
+                from basal.request import MAX_BODY_BYTES as NATIVE_MAX_BODY_BYTES
+                from basal.request import multipart_body, read_multipart
+
+                if len(raw) > NATIVE_MAX_BODY_BYTES:
+                    return error(path, 413, "request body exceeds the Engine limit", "REQUEST_TOO_LARGE")
+                parts = read_multipart(raw, content_type)
+                from basal.media import MAX_BYTES as NATIVE_MAX_MEDIA_BYTES
+                from basal.media import MAX_ITEMS as NATIVE_MAX_MEDIA_ITEMS
+
+                files = [data for name, _, data in parts if name == "media"]
+                if len(files) > NATIVE_MAX_MEDIA_ITEMS:
+                    return error(
+                        path, 400, f"at most {NATIVE_MAX_MEDIA_ITEMS} media files are accepted", "INVALID_REQUEST"
+                    )
+                if any(len(data) > NATIVE_MAX_MEDIA_BYTES for data in files):
+                    return error(path, 413, "a media file exceeds the Engine limit", "REQUEST_TOO_LARGE")
+                body = multipart_body(raw, content_type, parts)
+            else:
+                body = json.loads(raw)
+        except RequestError as exc:
+            return error(path, 400, str(exc), "INVALID_REQUEST")
         except (ValueError, RecursionError):
             return error(path, 400, "malformed JSON", "INVALID_JSON")
         if not isinstance(body, dict):
@@ -133,7 +162,7 @@ def build_app(fleet, stats, keys=None, cors_origins=(), mcp=False, host="127.0.0
             return error(
                 path, 404, f"model '{model}' is not loaded; loaded models: {loaded_text(loaded)}", "MODEL_NOT_FOUND"
             )
-        if path in SYSTEMONE:  # the child's own API has no model field; Decisions translation drops it itself
+        if path in SYSTEMONE:
             body = {k: v for k, v in body.items() if k != "model"}
         upstream = "/v1/systemone" if path in SYSTEMONE else "/v1/decisions"
         decision = asyncio.create_task(
@@ -147,7 +176,7 @@ def build_app(fleet, stats, keys=None, cors_origins=(), mcp=False, host="127.0.0
                 await asyncio.gather(decision, return_exceptions=True)
                 return Response(status_code=499)
             r = await decision
-        except (KeyError, RuntimeError) as exc:  # unloaded or restarted since the check above
+        except (KeyError, RuntimeError) as exc:
             return error(path, 409, f"model '{model}' is not ready: {exc}", "MODEL_NOT_READY")
         except httpx.HTTPError as exc:
             return error(path, *upstream_error(exc))
@@ -161,6 +190,46 @@ def build_app(fleet, stats, keys=None, cors_origins=(), mcp=False, host="127.0.0
             status_code=r.status_code,
             media_type=r.headers.get("content-type", "application/json"),
             headers={"Retry-After": r.headers["Retry-After"]} if "Retry-After" in r.headers else {},
+        )
+
+    async def capabilities(request):
+        if not feature("capabilities"):
+            return JSONResponse(
+                {"error": "the installed Engine does not expose /v1/capabilities", "code": "CAPABILITIES_UNAVAILABLE"},
+                status_code=501,
+            )
+        model = request.query_params.get("model")
+        loaded = api_loaded_ids()
+        if not model or len(model) > 256:
+            return JSONResponse(
+                {"error": "a loaded model is required in the model query parameter", "code": "MODEL_REQUIRED"},
+                status_code=400,
+            )
+        if model not in loaded:
+            return JSONResponse({"error": f"model '{model}' is not loaded", "code": "MODEL_NOT_FOUND"}, status_code=404)
+        try:
+            with fleet.lease(model) as runner:
+                response = await client["http"].get(runner._url("/v1/capabilities"), timeout=5)
+        except (KeyError, RuntimeError) as exc:
+            return JSONResponse(
+                {"error": f"model '{model}' is not ready: {exc}", "code": "MODEL_NOT_READY"}, status_code=409
+            )
+        except httpx.HTTPError:
+            return JSONResponse(
+                {"error": "the Engine capabilities endpoint is unavailable", "code": "UPSTREAM_ERROR"}, status_code=502
+            )
+        if response.status_code == 404:
+            return JSONResponse(
+                {
+                    "error": "the selected Engine server does not expose /v1/capabilities",
+                    "code": "CAPABILITIES_UNAVAILABLE",
+                },
+                status_code=501,
+            )
+        return Response(
+            response.content,
+            status_code=response.status_code,
+            media_type=response.headers.get("content-type", "application/json"),
         )
 
     async def models(_):
@@ -300,6 +369,7 @@ def build_app(fleet, stats, keys=None, cors_origins=(), mcp=False, host="127.0.0
             *[Route(p, forward, methods=["POST"]) for p in SYSTEMONE + DECISIONS],
             Route("/v1/models", models),
             Route("/health", health),
+            Route("/v1/capabilities", capabilities),
             Route("/v1/keys", keys_route),
             Route("/v1/stats", stats_route),
             Route("/metrics", metrics_route),

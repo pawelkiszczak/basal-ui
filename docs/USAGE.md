@@ -234,8 +234,13 @@ models loaded when basal-ui last ran, in load order. This category also holds up
   question builder for every type (`choice`, `noul`, `score`, `multi`, `act` with simple costs or a
   cost matrix, `tool`, `classify`, `verify`, `compress`, `extract`, with `max_error` and evidence where the type takes
   them), or the raw JSON request (which carries `"model"`). **Request settings** contains `facts`, `lang`, Edit JSON,
-  and supported Thinking / early-exit controls, keeping the model and example selectors visible in the toolbar. Question names must be
-  non-blank and unique; requests containing fields or media the builder cannot restore stay visible in Edit JSON mode.
+  supported Thinking / early-exit controls, **Include Decision trace**, and **Return per-question errors**, keeping the model and example selectors visible in the toolbar.
+  Traces show the Engine's candidates, probabilities, threshold, chosen result and explanation. Per-question errors opt in to
+  `"errors": "per_question"`: valid questions can finish while malformed questions return their own error and code. Request-wide
+  validation still fails the whole Decision. Error panels never display an automation certificate. Both controls follow installed
+  Engine capabilities, remain off by default, and are preserved through Edit JSON and Replay. Comparison models and OpenAI
+  Decisions examples reject unsupported native options instead of silently omitting them.
+  Question names must be non-blank and unique; requests containing fields or media the builder cannot restore stay visible in Edit JSON mode.
   **Fetch URL** loads one public HTTP(S) page on the app server into editable State without sending a Decision.
   HTML becomes readable text, JSON stays structured, and plain text stays text. The note shows the original and final
   URL, type, byte count and truncation; review the result before sending. Fetch is anonymous and bounded to 4 MiB,
@@ -377,10 +382,28 @@ out with a visible availability reason, and a saved non-default value is refused
 reaching a basal-serve that would not know the flag; the defaults emit nothing, so a configuration saved on 2.4.1
 loads unchanged.
 
+![Engine 3.0.3 cache controls](images/engine303-caching.png)
+
+With Engine 3.0.3 the dialog also exposes native dual-reading selection, preview VarLoop passes and exit confidence,
+response-cache size and lifetime, disk state-cache directory and size, stall detection (`auto`, `off` or seconds),
+stall-triggered process exit, and a required-graph-shapes file. A response-cache lifetime needs an enabled response cache.
+Disk state caching requires the Engine's graph and state-cache prerequisites; cached data can reveal prompt content, so
+choose a private local directory. The app does not delete cache files automatically. Whole-state disk matching is disabled
+in normal serving: the Engine reserves it for an uncalibrated maintenance server.
+
+Recurrent-model FP8 is offered only when the native model-shape check passes, or when the Engine explicitly permits the
+shape with **Experimental FP8** enabled. This opt-in does not bypass hardware or Backend requirements and can affect accuracy.
+VarLoop controls apply only to looped models with `varloop.json`; the Engine enforces each model's pass limit at startup.
+An Engine process that exits after a stall must be loaded again explicitly.
+
+
 **Two-way models** (Engine 3.0: `basal-3.0`, `basal-omni-2.0`) are read as trained only by some engines. A load adds
 the reading its mode needs (the MLX Metal forward, or `--llama-graph on`), a mode that would read the model one way
 is unavailable with its reason, and a load option set to such a reading is refused with that reason. The calibration
 panel then shows the calibration file of the engine that reads the model.
+For dual-reading models, the main Shipped calibration remains separate from an optional **Prefix reading calibration**.
+The prefix file is informational, not another selectable main calibration. Native applicability warnings remain visible;
+an unvalidated prefix file does not supply certified thresholds. Calibration reports also show the native model-weights digest.
 
 **Presets**
 save a set of options under a name to apply to any model; the Playground saves requests the same way (**Saved

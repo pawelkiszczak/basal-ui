@@ -36,6 +36,10 @@ This release adds model orchestration, scheduled inference, and new ways to buil
 
 ## Models and inference
 
+- Complete the Engine 3.0.3 core integration: advanced serving and cache controls, native LlamaGraph INT8 compatibility and explicit experimental recurrent FP8 opt-in.
+- Include optional Decision traces and per-question errors in the Playground and native API. Failed questions are shown as errors, never certified answers; nested extract-list values retain their source spans and an experimental warning.
+- Accept bounded native multipart uploads through the gateway and expose authenticated, model-scoped `/v1/capabilities`.
+- Report native model-weight identities and distinguish the main Shipped calibration from an optional prefix-reading calibration on dual-reading models.
 - Filter **All models** by name, download/load state, model compatibility, run availability and memory fit; clear all filters in one action. Setup and Unload use the shared secondary-action styling.
 - Show a translated, screen-reader-announced pending status during initial loading and foreground actions, including while sending a Decision. See the [English](images/loading-progress.png) and [Polish](images/loading-progress-pl.png) captures.
 - Create named escalation and Blend [Cascades](USAGE.md#cascades) from ready local models. Escalation supports an

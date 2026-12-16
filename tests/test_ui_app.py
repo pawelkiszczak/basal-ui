@@ -4013,3 +4013,31 @@ def test_existing_blend_with_fallback_cannot_start(tmp_path, monkeypatch):
         response = client.post("/api/cascades/route/start")
         assert response.status_code == 409 and "Blend cannot use" in response.json()["detail"]["detail"]
         assert "route" not in fleet.runners and "route" not in fleet.draining
+
+
+@pytest.mark.parametrize("reading", ["recurrent_fp8", "two_way_int8"])
+def test_native_three_settings_can_be_saved_and_loaded_with_their_required_controls(tmp_path, monkeypatch, reading):
+    from basal_ui import options
+    from tests.test_ui_options import BASAL_3, PICO, probe
+
+    if "dual_reading" in options.unavailable_options():
+        pytest.skip("requires native Engine 3 serving controls")
+    probe(monkeypatch, mlx_recurrent=False)
+    hw = Hardware("cuda", "NVIDIA H100", 80 * 1024**3, None, (9, 0), frozenset({"cuda", "vllm", "fla"}))
+    variant = PICO if reading == "recurrent_fp8" else BASAL_3
+    selected = {"mode": "fp8", "fp8_experimental": "on"} if reading == "recurrent_fp8" else {"mode": "int8"}
+    app, fleet = app_for(tmp_path, [variant], hw=hw)
+    # Validate the real option and routing paths without launching a GPU child.
+    monkeypatch.setattr(fleet, "load", lambda *args, **kwargs: True)
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        if reading == "recurrent_fp8":
+            refused = client.put("/api/models/options", json={"id": variant.id, "options": {"mode": "fp8"}})
+            assert refused.status_code == 400
+        saved = client.put("/api/models/options", json={"id": variant.id, "options": selected})
+        assert saved.status_code == 200, saved.text
+        data = client.get("/api/models/options", params={"id": variant.id}).json()
+        assert next(row for row in data["modes"] if row["mode"] == selected["mode"])["available"]
+        if reading == "two_way_int8":
+            assert data["options"]["llama_graph"] == "on"
+        loaded = client.post("/api/load", json={"id": variant.id, "options": data["options"]})
+        assert loaded.status_code == 202, loaded.text

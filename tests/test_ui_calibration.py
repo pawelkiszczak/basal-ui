@@ -678,7 +678,7 @@ def test_a_file_fitted_on_a_cache_snapshot_belongs_to_the_served_repo(tmp_path):
     assert json.loads(path.read_text())["fitted_on"] == {"model": str(local)}
 
 
-@pytest.mark.parametrize("field", ["revision", "model_files", "model_content"])
+@pytest.mark.parametrize("field", ["revision", "model_files", "model_content", "model_weights"])
 def test_snapshot_rewrite_preserves_engine_recorded_identity(tmp_path, field):
     snapshot = tmp_path / "models--Remek--basal-2.0-mini" / "snapshots" / "local-revision"
     snapshot.mkdir(parents=True)
@@ -807,7 +807,7 @@ def test_calibration_report_returns_new_fields_only_when_present(tmp_path, confi
         **FITTED,
         "fitted_on": {
             "revision": "served-revision",
-            "model_files": "digest",
+            "model_weights": "tensor-digest",
             "kept_shipped": ["noul"],
             "kept_shipped_from": {"file": "CALIBRATION.json"},
         },
@@ -824,6 +824,7 @@ def test_calibration_report_returns_new_fields_only_when_present(tmp_path, confi
         response = client.get("/api/calibrations/report", params={"id": "mini", "file": str(path)}).json()
         assert response["report"] == "engine report"
         assert response["details"]["fitted_on"]["revision"] == "served-revision"
+        assert response["details"]["fitted_on"]["model_weights"] == "tensor-digest"
         assert response["details"]["thresholds"]["0.05"]["per_type"]["choice"]["reason"] == "CERT refutes"
         path.write_text(json.dumps(FITTED))
         assert client.get("/api/calibrations/report", params={"id": "mini", "file": str(path)}).json() == {
@@ -878,6 +879,38 @@ def test_keep_options_checks_file_identity_orders_and_engine(tmp_path):
     assert calibration.keep_options(model, "eager", {}, rows=rows) == {}
     path.unlink()
     assert calibration.keep_options(model, "eager", {}) == {}
+
+
+@pytest.mark.skipif("--keep-shipped" not in engine.calibrate_flags(), reason="Engine does not support --keep-shipped")
+@pytest.mark.skipif(not hasattr(calibrate, "model_weights_id"), reason="Engine does not support model_weights identity")
+def test_keep_options_rejects_another_checkpoint_saved_rows_baseline(tmp_path):
+    model = tmp_path / "source-model"
+    model.mkdir()
+    path = tmp_path / "baseline.json"
+    baseline = {
+        **FITTED,
+        "engine": "eager",
+        "fitted_on": {"model": str(model), "model_weights": "other-checkpoint"},
+    }
+    path.write_text(json.dumps(baseline))
+    rows = tmp_path / "fit.rows.jsonl"
+    rows.write_text(
+        json.dumps(
+            {
+                "basal_calibrate_rows": 1,
+                "baseline": str(path),
+                "kind": "torch",
+                "quant": None,
+                "model": str(model),
+                "model_weights": "served-checkpoint",
+                "fmt": 2,
+                "orders": 1,
+                "layout": "canonical",
+            }
+        )
+        + "\n"
+    )
+    assert calibration.keep_options(model, "eager", {}, rows=rows) == {}
 
 
 def test_fit_uses_active_model_snapshot_and_options(tmp_path, monkeypatch, config):
@@ -1073,6 +1106,34 @@ def test_active_snapshot_survives_cache_ref_change(tmp_path, monkeypatch, config
         )
 
 
+def test_dual_model_reports_native_main_and_active_prefix_calibrations(tmp_path, config):
+    config.joinpath("basal.json").write_text(
+        json.dumps(
+            {
+                "prompt": 2,
+                "layout": "qfirst",
+                "two_way": True,
+                "dual": {"modes": {"prefix_header": {"prefix_bidir": True, "layout": "header", "header_k": 4}}},
+            }
+        )
+    )
+    main = config / "CALIBRATION.json"
+    prefix = config / "CALIBRATION.header.json"
+    main.write_text(json.dumps(FITTED))
+    prefix.write_text(json.dumps(FITTED))
+    settings.set_load_options("mini", {"mode": "eager", "layout": "qfirst"})
+    fleet, app = make_app(tmp_path)
+    runner = Runner(models_dir_fn=lambda: tmp_path, platform_fn=lambda: "cpu", settings_mod=settings)
+    runner.state, runner.model, runner.mode, runner.loaded_path = "ready", "mini", "eager", str(config)
+    runner.options = {"mode": "eager", "layout": "header"}
+    fleet.runners["mini"] = runner
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        shipped = client.get("/api/calibrations", params={"id": "mini"}).json()["shipped"]
+    assert shipped["file"] == str(main) and shipped["context"]["layout"] == "canonical"
+    assert shipped["prefix"]["file"] == str(prefix)
+    assert shipped["prefix"]["context"]["layout"] == "header"
+
+
 def test_missing_model_snapshot_refits_saved_rows_without_engine_or_reservation(tmp_path, monkeypatch):
     fleet, app = make_app(tmp_path)
     directory = settings.calibrations_dir("mini")
@@ -1189,6 +1250,10 @@ def test_in_process_setup_failure_releases_reservation(tmp_path, monkeypatch, co
         (
             {"basal_calibrate_rows": 1, "model": "org/model", "revision": "abc"},
             {"model": "org/model", "revision": "def"},
+        ),
+        (
+            {"basal_calibrate_rows": 1, "model": "org/model", "model_weights": "rows-weight-id"},
+            {"model": "org/model", "model_weights": "paired-weight-id"},
         ),
     ],
 )
@@ -1369,13 +1434,34 @@ def test_refit_uses_declared_paired_revision_not_baseline_revision(tmp_path, mon
     _, app = make_app(tmp_path)
     original = tmp_path / "source.json"
     original.write_text(
-        json.dumps({**FITTED, "fitted_on": {"model": "org/model", "revision": "producer", "layout": "qfirst"}})
+        json.dumps(
+            {
+                **FITTED,
+                "fitted_on": {
+                    "model": "org/model",
+                    "revision": "producer",
+                    "model_weights": "snapshot-weight-id",
+                    "layout": "qfirst",
+                },
+            }
+        )
     )
     rows = original.with_suffix(".rows.jsonl")
     baseline = tmp_path / "models--org--model" / "snapshots" / "other-revision" / "CALIBRATION.json"
     baseline.parent.mkdir(parents=True)
     baseline.write_text(json.dumps(FITTED))
-    rows.write_text(json.dumps({"basal_calibrate_rows": 1, "model": "org/model", "baseline": str(baseline)}) + "\n")
+    rows.write_text(
+        json.dumps(
+            {
+                "basal_calibrate_rows": 1,
+                "model": "org/model",
+                "revision": "producer",
+                "model_weights": "snapshot-weight-id",
+                "baseline": str(baseline),
+            }
+        )
+        + "\n"
+    )
     with TestClient(app, base_url="http://127.0.0.1") as client:
         response = client.post("/api/calibrate", json={"id": "mini", "input": str(rows), "from_rows": True})
         assert response.status_code == 202
@@ -1383,6 +1469,7 @@ def test_refit_uses_declared_paired_revision_not_baseline_revision(tmp_path, mon
         assert job["phase"] == "done_with_warnings", job
         fitted = json.loads(Path(job["result"]["file"]).read_text())["fitted_on"]
         assert fitted["revision"] == "producer" and fitted["layout"] == "qfirst"
+        assert fitted["model_weights"] == "snapshot-weight-id"
 
 
 def test_calibration_stem_skips_orphan_saved_rows(tmp_path):

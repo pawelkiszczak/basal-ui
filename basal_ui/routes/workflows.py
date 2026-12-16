@@ -724,7 +724,14 @@ def create_router(context: AppContext):
             details = {
                 "fitted_on": {
                     k: fitted[k]
-                    for k in ("revision", "model_files", "model_content", "kept_shipped", "kept_shipped_from")
+                    for k in (
+                        "revision",
+                        "model_files",
+                        "model_content",
+                        "model_weights",
+                        "kept_shipped",
+                        "kept_shipped_from",
+                    )
                     if k in fitted
                 },
                 "conformal": cal.get("conformal"),

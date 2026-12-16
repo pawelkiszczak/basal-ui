@@ -582,11 +582,14 @@ def create_router(context: AppContext):
         local = catalog.is_downloaded(variant, settings_mod.models_dir(), revision=local_revision)
         base = str(local.resolve()) if local else None
         return {
-            "modes": load_options.available_modes(variant, current, assessment),
+            "modes": load_options.available_modes(variant, current, assessment, merged, local),
             "options": merged,
             "saved": bool(saved),
             "defaults": load_options.DEFAULTS,
-            "load_choices": {key: load_options.CHOICES[key] for key in ("long_lane", "soam")},
+            "load_choices": {
+                key: load_options.CHOICES[key]
+                for key in ("long_lane", "soam", "fp8_experimental", "dual_reading", "state_cache_match", "stall_exit")
+            },
             "media_modes": load_options.available_media_modes(assessment, current),
             "mlx_packed_reason": packed_reason,
             "mlx_packed_reason_code": packed_code,
@@ -623,7 +626,7 @@ def create_router(context: AppContext):
             current = hw()
             assessment = catalog.assess(variant, current)
             default_mode = assessment.mode
-            merged = load_options.validate(body.get("options"), default_mode, media)
+            merged = load_options.validate(body.get("options"), default_mode, media, variant)
             local = catalog.is_downloaded(variant, settings_mod.models_dir(), revision=merged.get("revision"))
             finetune_manager.check_adapter(variant.id, local, merged.get("adapter"))
             if media:
@@ -636,7 +639,9 @@ def create_router(context: AppContext):
                 default_mode = merged["mode"] or "eager"
             elif merged["mode"]:
                 chosen = next(
-                    m for m in load_options.available_modes(variant, current, assessment) if m["mode"] == merged["mode"]
+                    m
+                    for m in load_options.available_modes(variant, current, assessment, merged, local)
+                    if m["mode"] == merged["mode"]
                 )
                 if not chosen["available"]:
                     raise ValueError(f"--mode {merged['mode']}: {chosen['reason']}")

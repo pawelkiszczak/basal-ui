@@ -273,7 +273,7 @@ response.
 | the model was unloaded while the request arrived | 409 | `MODEL_NOT_READY` |
 | its `basal-serve` cannot be reached | 502 | `UPSTREAM_ERROR` |
 | no child response within the forwarding read timeout | 504 | `UPSTREAM_TIMEOUT` |
-| `Content-Type` is not `application/json` | 415 | `UNSUPPORTED_MEDIA_TYPE` |
+| unsupported `Content-Type` (native paths accept JSON or supported multipart; Decisions accepts JSON) | 415 | `UNSUPPORTED_MEDIA_TYPE` |
 | the body is over 256 MiB | 413 | `REQUEST_TOO_LARGE` |
 | a browser `Origin` outside the **CORS origins** setting | 403 | `ORIGIN_REFUSED` |
 
@@ -303,6 +303,22 @@ disconnects during persistence; 499 identifies cancellation while forwarding is 
 `GET /v1/models` lists the ready models in both shapes: `models` holds each model's basal-serve entry (as above) and
 `data` the OpenAI list (`{"id", "object": "model", "created", "owned_by": "basal"}`), with `"object": "list"`.
 `GET /health` answers `{"status": "ok", "models": [ids]}`.
+`GET /v1/capabilities?model=<loaded-model-id>` returns that native Engine's capabilities unchanged, with the same
+authentication, model scoping and readiness checks as Decision forwarding. It is not a synthesized capability set for
+Comparison models or Cascades.
+
+On `/v1/systemone` and `/v1/basal`, Engine 3.0.3 supports `multipart/form-data`: one `request` part containing the
+JSON request with `Content-Type: application/json`, plus repeated `media` file parts with an `image/...` or
+`audio/...` content type. The JSON part still carries the routing `model`. Media supplied in JSON precedes file parts.
+The native parser checks boundaries and part names; gateway body limits, native media limits, authorization and
+per-model limits still apply. OpenAI Decisions does not accept multipart or native-only request options.
+
+Native JSON and multipart requests preserve `trace: true` and `errors: "per_question"` when supported by the installed
+Engine. `trace` is returned separately, keyed by question name. A failed question in per-question mode is an answer
+with `error` and `code`; it is not a certified Decision result. The default `errors: "request"` retains whole-request
+failure behavior, and malformed envelopes, global limits and media errors still fail the request as a whole.
+`/api/status.features` exposes `trace`, `per_question_errors`, `capabilities` and `multipart` probes.
+
 
 `GET /v1/stats` returns basal-ui's statistics: `{"models": {id: {"requests", "questions", "errors", "input_tokens",
 "avg_latency_ms", "p50_ms", "p95_ms", "avg_best_prob", "first_used", "last_used", "by_type": {type: {"questions",
@@ -773,8 +789,11 @@ A loaded model's Active load settings and snapshot are used; otherwise its Saved
 `GET /api/calibrations?id=...` reports option availability in `options`. `GET /api/calibrations/keep-options?id=...&compare=...`
 returns a `types` object mapping eligible question types to their compared file, using `shipped`, `none`, or a file
 path for `compare`. The start request rechecks eligibility. `GET /api/calibrations/report?id=...&file=...` returns
-its original `report` text and, when present, `details` with fitted identity, conformal results and per-type threshold
-metadata. Old reports without those fields retain the original response shape.
+its original `report` text and, when present, `details` with fitted identity (including native `fitted_on.model_weights`),
+conformal results and per-type threshold metadata. Old reports without those fields retain the original response shape.
+For dual-reading models, `/api/calibrations` keeps `shipped.file` as the main Shipped calibration and may add an
+informational `shipped.prefix` with its own file, context and warning. It is not a selectable main calibration; when the
+Engine cannot validate it, prefix thresholds are not reported as certified.
 ## Playground question sets
 `GET /api/question-sets` lists Engine set names, available languages and question counts.
 `POST /api/question-sets/{name}` accepts JSON with `lang` (`auto`, `pl` or `en`, default `auto`), string `state`

@@ -412,3 +412,14 @@ def test_benchmark_retains_distinct_http_failures_without_retry(tmp_path):
     assert result["errors"] == 3 and result["error_statuses"] == {"422": 1, "503": 1, "500": 1}
     assert len(fleet.sources) == bench.WARMUP + 4
     assert "retained diagnostic" in job.log.text() and "bench-id" in job.log.text()
+
+
+def test_per_question_mode_leaves_question_validation_to_engine():
+    from basal_ui.compat import child_request
+
+    body = {"errors": "per_question", "questions": {"bad": "invalid"}, "state": "s"}
+    forwarded, _ = child_request("/v1/systemone", body)
+    assert forwarded == body
+    rejected, response = child_request("/v1/systemone", {**body, "errors": "request"})
+    assert rejected is None
+    assert response.status_code == 422

@@ -27,11 +27,28 @@ LIMIT_DEFAULTS = {
     "max_prompt_mb": 512,
     "stall_s": None,
 }
+
+
+def _native_option(key, fallback):
+    return (serve_option("--" + key.replace("_", "-")) or ((), fallback))[1]
+
+
 DEFAULTS = {
     **{
         key: (option[1] if (option := serve_option("--" + key.replace("_", "-"))) else default)
         for key, default in LIMIT_DEFAULTS.items()
     },
+    "varloop_passes": _native_option("varloop_passes", None),
+    "varloop_exit_tau": _native_option("varloop_exit_tau", None),
+    "fp8_experimental": _native_option("fp8_experimental", "off"),
+    "dual_reading": _native_option("dual_reading", "auto"),
+    "response_cache_mb": _native_option("response_cache_mb", None),
+    "response_cache_ttl": _native_option("response_cache_ttl", None),
+    "state_cache_dir": _native_option("state_cache_dir", None),
+    "state_cache_disk_gb": _native_option("state_cache_disk_gb", 20.0),
+    "state_cache_match": _native_option("state_cache_match", "prefix"),
+    "stall_exit": _native_option("stall_exit", "off"),
+    "require_graph_shapes": _native_option("require_graph_shapes", None),
     "mode": None,
     "quant": None,
     "revision": None,
@@ -151,6 +168,10 @@ CHOICES = {
     "quant_load": ("gpu", "cpu"),
     "nvfp4_scope": ("all", "mlp"),
     "reread_image": (None, 70, 140, 280, 560, 1120),
+    "fp8_experimental": (serve_option("--fp8-experimental") or (("off", "on"), "off"))[0],
+    "dual_reading": (serve_option("--dual-reading") or (("auto", "two-way", "prefix"), "auto"))[0],
+    "state_cache_match": (serve_option("--state-cache-match") or (("prefix", "whole"), "prefix"))[0],
+    "stall_exit": (serve_option("--stall-exit") or (("off", "on"), "off"))[0],
 }
 BOOLS = (
     "deterministic",
@@ -186,6 +207,11 @@ NUMBERS = {
     "fp8_bf16_layers": (0, None, True, False),
     "graph_memory_gb": (0, None, False, True),
     "rank_max_candidates": (1, None, True, False),
+    "varloop_passes": (1, None, True, False),
+    "varloop_exit_tau": (0, 1, False, False),
+    "response_cache_mb": (0, None, False, True),
+    "response_cache_ttl": (0, None, False, True),
+    "state_cache_disk_gb": (0, None, False, True),
 }
 TEXTS = (
     "ollama_url",
@@ -201,6 +227,8 @@ TEXTS = (
     "prepared",
     "nvfp4_amax",
     "adapter",
+    "state_cache_dir",
+    "require_graph_shapes",
 )
 ORDERS = re.compile(r"1|2|auto|2le(?:[2-9]|[1-9]\d*)\Z")
 KERNELS = "sdpa|efficient|cudnn|fa3|fa4"
@@ -235,7 +263,13 @@ def _number(key, value):
             valid = math.isfinite(value)
         except OverflowError:
             valid = False
-    strict_integer = key in ("order_average", "reread_max_tokens", "fp8_bf16_layers", "rank_max_candidates")
+    strict_integer = key in (
+        "order_average",
+        "reread_max_tokens",
+        "fp8_bf16_layers",
+        "rank_max_candidates",
+        "varloop_passes",
+    )
     if not valid or (integer and int(value) != value) or (strict_integer and not isinstance(value, int)):
         raise ValueError(f"load option {key} must be {'an integer' if integer else 'a number'}")
     if (value <= lo if open_lo else value < lo) or (hi is not None and value > hi):
@@ -321,7 +355,7 @@ def validate(options: dict | None, default_mode: str | None = None, media=False,
             if (
                 not isinstance(value, list)
                 or len(value) != 2
-                or any(isinstance(x, bool) or not isinstance(x, (int, float)) for x in value)
+                or any(isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x) for x in value)
                 or not 0 <= value[0] <= value[1] <= 1
             ):
                 raise ValueError("load option auto_band must be [low, high] with 0 <= low <= high <= 1")
@@ -416,11 +450,12 @@ def exit_heads_unavailable(v) -> str | None:
     return None if v.exit_heads else OPTION_TEMPLATES["mode_exit_heads_missing"]
 
 
-def available_modes(v, hw, assessment) -> list[dict]:
+def available_modes(v, hw, assessment, load_options=None, model_dir=None) -> list[dict]:
     """Every basal-serve mode in MODE_ORDER with whether this machine can serve the variant with it and why not."""
     graph = _cuda_graph(v, hw)
     cap = hw.cuda_capability or (0, 0)
     nvidia = hw.platform == "cuda" and "rocm" not in hw.engines  # ROCm reports platform "cuda" too
+    requires_fp8_experimental = False
     mlx_port = v.port.startswith("MLX") or v.port == "bf16"
     reasons = {
         "fast": graph,
@@ -488,8 +523,11 @@ def available_modes(v, hw, assessment) -> list[dict]:
     if v.recurrent:
         for m in ("fast", "fast-nocompile"):
             reasons[m] = reasons[m] or (None if "fla" in hw.engines else FLA_REASON)
-        for m in ("fp8", "nvfp4", "int8"):  # refused on every GPU: the model's own reason first
-            reasons[m] = gdn_refused(m, device=False)
+        for m in ("nvfp4", "int8"):  # these remain refused by the recurrent model itself
+            reasons[m] = gdn_refused(m, device=False) or reasons[m]
+        reasons["fp8"] = reasons["fp8"] or gdn_refused("fp8", device=False)
+        if not reasons["fp8"]:
+            reasons["fp8"], requires_fp8_experimental = recurrent_fp8_gate(v, load_options, model_dir)
         reasons["fast-exit"] = reasons["mps"] = RECURRENT_REASON
         if not feature("mlx_recurrent"):
             reasons["mlx"] = reasons["mlx-q8"] = MLX_RECURRENT_REASON
@@ -520,6 +558,7 @@ def available_modes(v, hw, assessment) -> list[dict]:
             "reason_code": _availability_message(reasons[m])[0],
             "reason_params": _availability_message(reasons[m])[1],
             "default": m == assessment.mode,
+            **({"requires_fp8_experimental": True} if m == "fp8" and requires_fp8_experimental else {}),
         }
         for m in MODE_ORDER
     ]
@@ -568,7 +607,7 @@ OPTION_TEMPLATES = {
     "mode_exit_heads_missing": "this checkpoint ships no exit heads (exit_heads/heads.pt)",
     "mode_nvfp4_blackwell": "NVFP4 needs a Blackwell GPU (capability 10.0+)",
     "mode_int8_engine": "--mode int8 needs basal engine 2.5.0 or newer",
-    "mode_int8_model": "--mode int8 quantises the bf16 weights of basal-omni ultra at load (the model its accuracy gate passed on); use fast (bf16) for this model",
+    "mode_int8_model": "--mode int8 is gated to calibrated basal-omni ultra or LlamaGraph on bf16 basal-3.0; use fast (bf16) otherwise",
     "mode_int8_hardware": "int8 matrix multiplies need compute capability 8.0+ (Ampere and newer); use fast (bf16) on this GPU",
     "mode_eager_format": "the eager engine reads bf16 weights, not {port}",
     "mode_vllm_install": "install basal[vllm] (own environment, docs/INSTALL.md)",
@@ -588,6 +627,7 @@ OPTION_TEMPLATES = {
     "mode_architecture": "Strix and TPU require a Llama-architecture model",
     "mode_mlx_q8": "{port} weights are quantised already (mlx-q8 quantises at load)",
     "mode_fp8_hardware": "FP8 matrix multiplies need compute capability 8.9+ (Ada, Hopper, Blackwell); use fast (bf16) on this GPU",
+    "mode_gdn_fp8_experimental": "Qwen3.5 FP8 at load is unavailable unless its shape passes the native accuracy gate; enable fp8_experimental to opt in",
     "mode_attached": "attached models serve in eager, mps, mlx, mlx-q8 or fast",
     "mode_vllm_media": "vLLM media serving needs an NVIDIA GPU with basal[vllm] (docs/OMNI.md)",
     "reason_recurrent": "recurrent-state layers (Gated DeltaNet, Qwen3.5): fast-exit and mps keep attention keys and values only and would answer wrongly; basal-serve refuses them. Use fast (CUDA), eager, vllm or gguf",
@@ -680,10 +720,36 @@ ENGINE_FLAGS = {
         "rank_max_candidates",
         "adapter",
         "llama_graph",
+        "varloop_passes",
+        "varloop_exit_tau",
+        "fp8_experimental",
+        "dual_reading",
+        "response_cache_mb",
+        "response_cache_ttl",
+        "state_cache_dir",
+        "state_cache_disk_gb",
+        "state_cache_match",
+        "stall_exit",
+        "require_graph_shapes",
     )
 }
 # the flags Engine 3.0 added
-ENGINE_3_FLAGS = frozenset({"llama_graph"})
+ENGINE_3_FLAGS = frozenset(
+    {
+        "llama_graph",
+        "varloop_passes",
+        "varloop_exit_tau",
+        "fp8_experimental",
+        "dual_reading",
+        "response_cache_mb",
+        "response_cache_ttl",
+        "state_cache_dir",
+        "state_cache_disk_gb",
+        "state_cache_match",
+        "stall_exit",
+        "require_graph_shapes",
+    }
+)
 
 
 def unavailable_options() -> dict[str, str]:
@@ -708,22 +774,50 @@ def fp8_unavailable(hw):
 
 
 def int8_unavailable(v, hw):
-    """Why --mode int8 / --quant int8 cannot serve this variant here, None when it can: basal-serve 2.5.0 quantises
-    basal-omni ultra's bf16 weights only (engine.omni_quant_refused, OMNI_QUANT_SHAPES) on compute capability 8.0+
-    (int8block.int8_refused)."""
-    if not (v.family.startswith("basal-omni") and v.tier == "ultra" and v.port == "bf16"):
+    """Why INT8 cannot run here: native INT8 supports calibrated basal-omni ultra and, from Engine 3, LlamaGraph
+    on bf16 basal-3.0; its Triton kernel needs NVIDIA compute capability 8.0+."""
+    ultra = v.family.startswith("basal-omni") and v.tier == "ultra" and v.port == "bf16"
+    llama = v.family == "basal-3.0" and v.port == "bf16"
+    if not ultra and not llama:
         return OPTION_TEMPLATES["mode_int8_model"]
+    if llama and "--llama-graph" not in serve_flags():
+        return OPTION_TEMPLATES["option_engine_3"]
     if hw.platform != "cuda" or (hw.cuda_capability or (0, 0)) < (8, 0) or "rocm" in hw.engines:
         return OPTION_TEMPLATES["mode_int8_hardware"]
     return None
 
 
+def recurrent_fp8_gate(v, load_options=None, model_dir=None):
+    """Native Qwen3.5 FP8 shape gate -> (current reason, whether experimental alone clears it)."""
+    if not v.recurrent:
+        return None, False
+    settings = load_options or {}
+    if "--fp8-experimental" not in serve_flags():
+        return OPTION_TEMPLATES["option_engine_3"], False
+    from basal import gdn_graph
+
+    scaling = settings.get("fp8_scaling", "auto")
+    model_dir = model_dir or getattr(v, "local_dir", None)
+    if model_dir:
+        refusal = gdn_graph.fp8_shape_refused(model_dir, scaling)
+        requires = refusal is not None and gdn_graph.fp8_shape_refused(model_dir, scaling, experimental=True) is None
+    else:
+        resolved = gdn_graph.fp8_scaling_of_gdn(scaling)
+        requires = not (gdn_graph.GDN_FP8_SHAPES.get(resolved) or {})
+        refusal = None if settings.get("fp8_experimental") == "on" else (OPTION_TEMPLATES["mode_gdn_fp8_experimental"])
+    if settings.get("fp8_experimental") == "on" and requires:
+        refusal = None
+    return refusal, requires
+
+
 def two_way_unavailable(v, mode):
-    """Why --mode cannot read a two-way variant as trained here, None when it can: only the engine's own Gemma 4
-    forward (eager, fast, fast-nocompile), LlamaGraph (fast, fast-nocompile, fp8; --llama-graph on) and the MLX
-    Metal forward read two ways (basal/server.py two_way_refused)."""
+    """Why a mode cannot read a two-way variant as trained: native Gemma forward, LlamaGraph or MLX Metal only."""
     llama = v.family == "basal-3.0"
-    if mode in (("mlx", "fast", "fast-nocompile") if llama else ("eager", "fast", "fast-nocompile")):
+    if not llama and mode in ("eager", "fast", "fast-nocompile"):
+        return None
+    if llama and mode == "mlx" and feature("two_way"):
+        return None
+    if llama and mode in ("fast", "fast-nocompile", "fp8", "int8") and "on" in CHOICES["llama_graph"]:
         return None
     return OPTION_TEMPLATES["two_way_llama" if llama else "two_way_gemma"]
 
@@ -736,9 +830,10 @@ TWO_WAY_READING = {  # the option that would read a two-way Llama model one way,
 
 
 def reading_options(v, mode):
-    """What a variant needs beyond basal-serve's defaults to be read as trained in this mode: a two-way model is
-    read two ways only by the MLX Metal forward and, when it is a Llama model, by the CUDA graph engine with
-    --llama-graph on and no template prefix (its model card)."""
+    """Engine arguments needed to preserve native model reading: two-way models require their native forward, while
+    INT8 on basal-3.0 uses the LlamaGraph implementation."""
+    if mode == "int8" and v.family == "basal-3.0" and "on" in CHOICES["llama_graph"]:
+        return {"llama_graph": "on", **({"template_prefix": "off"} if getattr(v, "two_way", False) else {})}
     if not getattr(v, "two_way", False) or mode not in MODES:  # a duck-typed variant (tests) has no two_way
         return {}
     if mode == "mlx":

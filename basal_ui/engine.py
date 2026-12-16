@@ -146,6 +146,15 @@ FEATURES = {
     "finetune": lambda: _spec("basal.finetune") is not None,
     "presets": lambda: _spec("basal.presets") is not None,
     "order_check": lambda: _spec("basal.ordercheck") is not None,
+    # Request interfaces are probed from Engine APIs, not release numbers.
+    "trace": lambda: _spec("basal.trace") is not None and _parameter("basal.server", "Server.respond", "body"),
+    "per_question_errors": lambda: _parameter("basal.server", "Server.decide_each", "body"),
+    "capabilities": lambda: callable(getattr(importlib.import_module("basal.server"), "capabilities_payload", None)),
+    "multipart": lambda: (
+        _spec("basal.request") is not None
+        and callable(getattr(importlib.import_module("basal.request"), "multipart_body", None))
+        and callable(getattr(importlib.import_module("basal.request"), "read_multipart", None))
+    ),
 }
 
 

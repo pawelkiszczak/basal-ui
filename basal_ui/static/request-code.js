@@ -13,7 +13,7 @@ window.RequestCode = (() => {
     delete body.source_url;
     if (!json) {
       const cardError = window.BasalUI.requestCardErrors(document.querySelectorAll('.question'), '');
-      if (cardError) throw cardError;
+      if (cardError && body.errors !== 'per_question') throw cardError;
     }
     const model = $('#playgroundModel').value || body.model;
     if (!model) throw new Error(t('Choose a model before generating API examples.'));

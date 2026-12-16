@@ -1091,6 +1091,7 @@ function mediaRequestFields() {
   if (selectedMedia.some(item => item.kind === 'image')) fields.detail = $('#mediaDetail').value;
   return fields;
 }
+$('#factsToggle').closest('label').insertAdjacentHTML('afterend',`<label><input class="switch" id="traceToggle" type="checkbox" aria-describedby="traceOptionReason"> ${t('Include Decision trace')}</label><small id="traceOptionReason" class="reason" hidden></small><label><input class="switch" id="perQuestionErrorsToggle" type="checkbox" aria-describedby="perQuestionErrorsReason"> ${t('Return per-question errors')}</label><small id="perQuestionErrorsReason" class="reason" hidden></small>`);
 // request-level options of the playground head; in Edit JSON mode they patch the JSON
 function requestOptionFields() {
   const fields={};
@@ -1099,6 +1100,8 @@ function requestOptionFields() {
   if(!$('#thinkSelect').hidden&&$('#thinkSelect').value)fields.think=$('#thinkSelect').value;
   if(!$('#thinkTextLabel').hidden&&$('#thinkTextToggle').checked)fields.think_text=true;
   if(!$('#earlyExitSelect').hidden&&$('#earlyExitSelect').value)fields.early_exit=$('#earlyExitSelect').value;
+  if($('#traceToggle').checked||$('#traceToggle')._explicit)fields.trace=$('#traceToggle').checked;
+  if($('#perQuestionErrorsToggle').checked||$('#perQuestionErrorsToggle')._explicit)fields.errors=$('#perQuestionErrorsToggle').checked?'per_question':'request';
   return fields;
 }
 const REQUEST_OPTION_KEYS=['facts','lang','think','think_text','early_exit'];
@@ -1185,6 +1188,12 @@ function setPlaygroundExperimental(model) {
   $('#thinkSelect').hidden=$('#thinkTextLabel').hidden=!think;
   if(JSON.stringify([...select.options].map(o=>o.value))!==JSON.stringify(['',...levels]))select.innerHTML=['',...levels].map(l=>`<option value="${esc(l)}">${l?t('Early exit: {level}',{level:esc(l)}):t('Early exit: server default')}</option>`).join('');
   select.hidden=!levels.length;
+  const comparison=modelEntry(model?.id)?.kind==='comparison';
+  for(const [id,key,reasonId,reason] of [['traceToggle','trace','traceOptionReason','This Engine does not support Decision traces.'],['perQuestionErrorsToggle','per_question_errors','perQuestionErrorsReason','This Engine does not support per-question errors.']]){
+    const control=$(`#${id}`), available=Boolean(statusCache?.features?.[key])&&!comparison, note=$(`#${reasonId}`);
+    control.disabled=!available;note.hidden=available;
+    note.textContent=available?'':t(comparison?'Comparison models do not support this request option.':reason);
+  }
 }
 function buildRequest() {
   const questions=Object.create(null), names=new Set();
@@ -1196,7 +1205,7 @@ function buildRequest() {
     const [,q]=parseQuestionCard(card);
     if(card._hideCoverage)delete q.coverage;
     const rowErrors=ChoiceEditor.errors(card);
-    if(rowErrors.length)throw new Error(`${name}: ${rowErrors.join(' ')}`);
+    if(rowErrors.length&&!$('#perQuestionErrorsToggle').checked)throw new Error(`${name}: ${rowErrors.join(' ')}`);
     if(!invalid)questions[name]=q;
   }
   if([...document.querySelectorAll('.q-name')].some(input=>!input.checkValidity()))throw new Error(t('Question names must be non-blank and unique.'));
@@ -1363,7 +1372,7 @@ function setRequest(req, names=[], replay=false) {  // names: file names of req.
   };
   if(!req||typeof req!=='object'||Array.isArray(req)||!Object.hasOwn(req,'state')||
      !Object.hasOwn(req,'questions')||!req.questions||typeof req.questions!=='object'||Array.isArray(req.questions))return preserveJson();
-  const known=new Set(['state','questions','facts','lang','think','think_text','early_exit','media','detail','model','source_url']);
+  const known=new Set(['state','questions','facts','lang','think','think_text','early_exit','trace','errors','media','detail','model','source_url']);
   const media=Array.isArray(req.media)?req.media:[];
   let restored=[];
   try {
@@ -1375,6 +1384,8 @@ function setRequest(req, names=[], replay=false) {  // names: file names of req.
        (Object.hasOwn(req,'detail')&&(!['default','high'].includes(req.detail)||(media.length>0&&!media.some(item=>item.type==='image'))))||
        (Object.hasOwn(req,'facts')&&req.facts!=='auto')||(Object.hasOwn(req,'lang')&&!['auto','pl','en'].includes(req.lang))||
        (Object.hasOwn(req,'think')&&!['','off','force'].includes(req.think))||(Object.hasOwn(req,'think_text')&&typeof req.think_text!=='boolean')||
+       (Object.hasOwn(req,'trace')&&typeof req.trace!=='boolean')||
+       (Object.hasOwn(req,'errors')&&!['request','per_question'].includes(req.errors))||
        (Object.hasOwn(req,'model')&&![...$('#playgroundModel').options].some(o=>o.value===req.model))||
        (Object.hasOwn(req,'early_exit')&&!([...$('#earlyExitSelect').options].some(o=>o.value===req.early_exit))))throw new Error();
     media.forEach((item,i)=>{
@@ -1397,6 +1408,8 @@ function setRequest(req, names=[], replay=false) {  // names: file names of req.
   stateInput._requestState={text:stateInput.value,value:structuredClone(req.state)};
   setChecked($('#factsToggle'),req.facts==='auto'); $('#langSelect').value=['pl','en'].includes(req.lang)?req.lang:'auto';
   $('#thinkSelect').value=['off','force'].includes(req.think)?req.think:''; setChecked($('#thinkTextToggle'),req.think_text===true);
+  setChecked($('#traceToggle'),req.trace===true);$('#traceToggle')._explicit=Object.hasOwn(req,'trace');
+  setChecked($('#perQuestionErrorsToggle'),req.errors==='per_question');$('#perQuestionErrorsToggle')._explicit=Object.hasOwn(req,'errors');
   if([...$('#earlyExitSelect').options].some(o=>o.value===req.early_exit))$('#earlyExitSelect').value=req.early_exit; else $('#earlyExitSelect').value='';
   $('#mediaDetail').value=req.detail||'default';
   $('#questions').innerHTML='';
@@ -1567,6 +1580,13 @@ const metaLine=text=>`<div class="answer-meta">${text}</div>`;
 const confidenceLine=answer=>metaLine(`${t('Confidence')}: ${answer.confidence==null?'—':pct(answer.confidence)}`);
 const chipList=(items,empty)=>items.length?`<div class="chips">${items.map(x=>`<span class="chip">${esc(x)}</span>`).join('')}</div>`:`<div class="muted">${esc(t(empty))}</div>`;
 const headlineDiv=text=>`<div class="headline">${text}</div>`;
+function* extractedFields(fields, prefix='') {
+  for(const [path,field] of Object.entries(fields||{})){
+    const name=prefix&&path?`${prefix}.${path}`:prefix||path;
+    yield [name,field];
+    for(const [index,item] of (field.items||[]).entries())yield* extractedFields(item.fields,`${name}[${index}]`);
+  }
+}
 const RESULT_VIEWS={
   rank(a){
     const rows=(a.ranking||[]).map((r,i)=>`<tr><td>${i+1}</td><td><code>${esc(r.key)}</code></td><td>${r.score==null?'—':num(r.score,4)}</td><td>${r.choice==null?'—':num(r.choice,4)}</td><td>${r.yes==null?'—':num(r.yes,4)}</td></tr>`).join('');
@@ -1602,8 +1622,9 @@ const RESULT_VIEWS={
     return `<pre class="compressed">${esc(a.compressed)}</pre>`+metaLine(t('kept {kept} of {total} {unit}s · {compressed}/{original} chars ({ratio})',{kept:(a.kept||[]).length,total:(a.units||[]).length,unit:esc(a.unit),compressed:esc(a.compressed_chars),original:esc(a.original_chars),ratio:esc(a.ratio)}));
   },
   extract(a,q,entry){
-    const rows=Object.entries(a.fields||{}).map(([path,f])=>`<tr><td><code>${esc(path)}</code></td><td>${esc(f.value==null?'—':textOf(f.value))}${f.error?`<span class="reason">${esc(f.error)}</span>`:''}</td><td>${pct(f.confidence)}</td><td>${esc(f.source)}</td><td>${automatedChips(f.automated,entry,a)}</td></tr>`).join('');
-    return `<div class="table-wrap"><table class="mini-table"><thead><tr><th>${t('Field')}</th><th>${t('Value')}</th><th>${t('Confidence')}</th><th>${t('Source')}</th><th>${t('Automated')}</th></tr></thead><tbody>${rows}</tbody></table></div><details><summary>${t('data')}</summary><pre>${esc(JSON.stringify(a.data,null,2))}</pre></details>`;
+    const rows=Array.from(extractedFields(a.fields),([path,f])=>`<tr><td><code>${esc(path)}</code></td><td>${esc(f.value==null?'—':textOf(f.value))}${f.error?`<span class="reason">${esc(f.error)}</span>`:''}</td><td>${pct(f.confidence)}</td><td>${esc(f.source)}</td><td>${automatedChips(f.automated,entry,a)}</td></tr>`).join('');
+    const listWarning=Object.values(a.fields||{}).some(field=>field.source==='list')?`<p class="reason">${t('List extraction is experimental. Verify each value against the source; list automation is not certified.')}</p>`:'';
+    return listWarning+`<div class="table-wrap"><table class="mini-table"><thead><tr><th>${t('Field')}</th><th>${t('Value')}</th><th>${t('Confidence')}</th><th>${t('Source')}</th><th>${t('Automated')}</th></tr></thead><tbody>${rows}</tbody></table></div><details><summary>${t('data')}</summary><pre>${esc(JSON.stringify(a.data,null,2))}</pre></details>`;
   },
 };
 function decisionView(name, a, q) {
@@ -1614,10 +1635,10 @@ function decisionView(name, a, q) {
 function sourceSpans(answers, request) {
   const spans=[];
   for(const [name,a] of Object.entries(answers||{})) {
-    if(!a||typeof a!=='object')continue;
+    if(!a||typeof a!=='object'||a.error)continue;
     (Array.isArray(a.evidence)?a.evidence:[]).forEach(e=>spans.push({start:e.start,end:e.end,kind:'evidence',label:name,probability:e.probability}));
     if(a.type==='compress'){const kept=new Set(a.kept||[]);(a.units||[]).forEach((u,i)=>spans.push({...u,kind:kept.has(i)?'kept':'dropped',label:`${name} · ${a.unit} ${i}`}));}
-    if(a.type==='extract')Object.entries(a.fields||{}).forEach(([path,f])=>{if(Number.isInteger(f.start)&&Number.isInteger(f.end))spans.push({start:f.start,end:f.end,kind:'field',label:`${name} · ${path}`,probability:f.confidence});});
+    if(a.type==='extract')for(const [path,f] of extractedFields(a.fields))if(Number.isInteger(f.start)&&Number.isInteger(f.end))spans.push({start:f.start,end:f.end,kind:'field',label:`${name} · ${path}`,probability:f.confidence});
   }
   return spans.filter(s=>Number.isInteger(s.start)&&Number.isInteger(s.end)&&s.end>s.start);
 }
@@ -1675,7 +1696,7 @@ function renderResults(data, request, mediaSnapshot=selectedMedia, evidenceStamp
   const answers=data?.answers || data || {}, entry=modelEntry(request.model); let html='';
   for(const [name,answer] of Object.entries(answers)) {
     const q=request.questions?.[name]||{};
-    html+=(data?.usage?.skipped||[]).includes(name)?`<article class="answer"><h3>${esc(name)}</h3><span class="badge fit-tight">${t('Skipped')}</span></article>`:DecisionTools.answerPanel(name,answer,q,entry);
+    html+=(data?.usage?.skipped||[]).includes(name)?`<article class="answer"><h3>${esc(name)}</h3><span class="badge fit-tight">${t('Skipped')}</span>${DecisionTools.tracePanel(data?.trace?.[name],q)}</article>`:DecisionTools.answerPanel(name,answer,q,entry,data?.trace?.[name]);
   }
   const spans=typeof request.state==='string'?sourceSpans(answers,request):[];
   const u=data?.usage, mediaUsage=u?.media;
@@ -1719,7 +1740,7 @@ async function sendDecision() {
   if(!request||typeof request!=='object'||Array.isArray(request)) { showDecideError(t('The request must be a JSON object.')); return; }
   if(!jsonMode){
     const invalid=[...document.querySelectorAll('.question')].filter(card=>card._error);
-    if(invalid.length){showDecideError(invalid.map(card=>`${$('.q-name',card).value||t('question')}: ${card._error}`).join('\n'));return;}
+    if(invalid.length&&request.errors!=='per_question'){showDecideError(invalid.map(card=>`${$('.q-name',card).value||t('question')}: ${card._error}`).join('\n'));return;}
   }
   const limitError=window.BasalUI.toolBudgetError(request, selectedModel); if(limitError){showDecideError(limitError);return;}
   request.model=selectedModel;
@@ -1784,6 +1805,7 @@ $('#mediaDetail').addEventListener('change',()=>syncRequest());
 $('#factsToggle').addEventListener('change',()=>syncRequest(false,REQUEST_OPTION_KEYS));
 $('#langSelect').addEventListener('change',()=>syncRequest(false,REQUEST_OPTION_KEYS));
 ['#thinkSelect','#thinkTextToggle','#earlyExitSelect'].forEach(s=>$(s).addEventListener('change',()=>syncRequest(false,REQUEST_OPTION_KEYS)));
+['#traceToggle','#perQuestionErrorsToggle'].forEach(selector=>$(selector).addEventListener('change',event=>{event.target._explicit=event.target.checked;syncRequest(false,[event.target.id==='traceToggle'?'trace':'errors']);}));
 $('#mediaLightboxClose').addEventListener('click',()=>$('#mediaLightbox').close());
 $('#mediaLightbox').addEventListener('click',e=>{if(e.target===$('#mediaLightbox'))$('#mediaLightbox').close();});
 window.addEventListener('beforeunload',()=>{cancelRecording();selectedMedia.forEach(item=>URL.revokeObjectURL(item.url));});
@@ -2021,7 +2043,7 @@ function renderManagerSummary() {
 let lastAttachedJobRefresh=null, attachedStatusSignature='';
 function renderStatus(s) {
   const recovered=!statusAvailable, oldFeatures=JSON.stringify(statusCache?.features); statusAvailable=true; statusCache=s;
-  if(oldFeatures!==JSON.stringify(s.features))document.querySelectorAll('.question').forEach(card=>{renderSharedFields(card);updateCardVisibility(card);});
+  if(oldFeatures!==JSON.stringify(s.features)){document.querySelectorAll('.question').forEach(card=>{renderSharedFields(card);updateCardVisibility(card);});setPlaygroundExperimental(readyModels().find(model=>model.id===selectedModel));}
   invalidateModelEvidence($('#results'));DecisionTools.invalidateModelEvidence();
   const attachJob=s.jobs?.attach;
   if(attachJob){
@@ -2492,6 +2514,7 @@ function renderCalibrationFiles(id, d) {
     return `<tr><td><label><input type="radio" name="calibrationUse" value="${esc(value)}"${checked?' checked':''}> ${esc(label)}</label>${f?.imported?` <span class="chip">${t('imported')}</span>`:''}${checked&&loaded?.restart_required?` <span class="badge fit-tight">${t('Restart to apply')}</span>`:''}${f?.warning?`<div class="reason">${esc(f.warning)}</div>`:''}${f?.error?`<div class="reason">${esc(f.error)}</div>`:''}${(f?.warnings||[]).map(w=>`<div class="reason">${esc(w)}</div>`).join('')}</td><td>${esc(f?.layout||'—')}</td><td>${fitted?`${esc(fitted.data??'')} · ${esc(fitted.decisions??'—')} ${t('decisions')}`:esc(typeof f?.fitted_on==='string'?f.fitted_on:'—')}</td><td>${fitted?Object.entries(fitted.per_type||{}).map(([t,n])=>`<span class="chip">${esc(t)} ${esc(n)}</span>`).join(' '):''}</td><td>${thresholdCell(allThresholds(f))}</td><td>${esc(automated||'—')}</td><td>${value&&f?.has_report?`<button type="button" data-report="${esc(value)}">${t('Report')}</button>`:''}</td></tr>`;
   };
   const ctx=d.shipped?.context, available=d.shipped?.file&&ctx, context=available?`${t('Shipped calibration')}: ${esc(shortName(d.shipped.file))} · ${esc(ctx.active?t('Active load settings'):t('Saved load settings'))} · ${esc(ctx.mode)}${ctx.quant?` · ${esc(ctx.quant)}`:''}${ctx.preset?` · ${esc(ctx.preset)}`:''} · ${esc(ctx.layout)}${ctx.adapter?` · adapter ${esc(shortName(ctx.adapter))}`:''}`:t('Shipped default unavailable');
+  const prefix=d.shipped?.prefix, prefixInfo=prefix?`<p class="muted">${t('Prefix reading calibration')}: ${esc(shortName(prefix.file))} · ${esc(prefix.context?.layout||'—')}</p>${prefix.warning?`<p class="reason">${esc(prefix.warning)}</p>`:''}`:'';
   const selection=d.selected?`${t('Selected custom calibration for next start')}: ${esc(shortName(d.selected))}`:`${t('Selected calibration')}: ${t('Shipped calibration')}`;
   const shipped=available?row(d.shipped,'',`${t('Shipped calibration')} · ${shortName(d.shipped.file)}`):'';
   const reason=layout&&calibrationBlocked?t('The installed Engine cannot calibrate this layout'):'';
@@ -2500,9 +2523,10 @@ function renderCalibrationFiles(id, d) {
   const help=`<details id="calibrationHelp" class="manager-help"><summary>${t('How calibration works')}</summary><p class="muted">${t("Fits temperatures and certified thresholds on your labelled requests (format: {input}; the simple {run} items with {gold} work too). Decision questions run against a temporary uncalibrated copy of the model, which needs its memory once more while it runs; task questions (classify / verify / extract with gold) are certified on the answers as served, so the engine runs in basal-ui's process instead (cancelling then takes effect when basal-calibrate finishes). Import adds a file fitted elsewhere (basal-calibrate on another machine); one fitted on another model is listed with basal-serve's warning.",{input:'<code>docs/CALIBRATION.md#input</code>',run:'<code>basal-run</code>',gold:'<code>gold</code>'})}</p><p>${t('Input: one labelled Decision per JSONL line with a “state”, non-empty “questions”, and a “gold” answer for each question. Simple basal-run records with “gold” are also accepted.')}</p><p>${t('Example: a choice has probabilities 0.80 and 0.20. For a two-option choice, a Selected calibration with an effective temperature T = 2 maps each probability to pᵢ^(1/T) / Σpⱼ^(1/T). The top confidence becomes √0.80 / (√0.80 + √0.20) = 0.667 (66.7%), down from 80%; the top choice stays the same, but confidence can change whether it clears a certified threshold.')}</p><p>${t('This is an example, not a promised fit result; the fitted value depends on labelled Decisions. The Selected calibration is used the next time the model starts. If it is already loaded, restart it to apply.')}</p><p>${t('To return to the calibration supplied for this execution configuration, select Shipped calibration in the Use column.')}</p></details>`;
   if(!$('#calibrationHelp'))$('#calibrationFiles').insertAdjacentHTML('beforebegin',help);
   const html=`<p class="muted">${context}<br>${selection}<br>${t('Fit layout')}: ${esc(layout||'—')}</p>${!available&&d.shipped?.error?`<p class="reason">${esc(d.shipped.error)}</p>`:''}${reason?`<p class="reason">${esc(reason)}</p>`:''}${mismatch?`<p class="reason">${esc(mismatch)}</p>`:''}<div class="table-wrap"><table><thead><tr><th>${t('Use')}</th><th>${t('Layout')}</th><th>${t('Fitted on')}</th><th>${t('Per type')}</th><th>${t('Certified thresholds')}</th><th>${t('Automated on CERT')}</th><th></th></tr></thead><tbody>${shipped}${d.files.map(f=>row(f,f.file,new Date(f.when*1000).toLocaleString())).join('')}</tbody></table></div>`;
-  const content=JSON.stringify([id,html,d.calibrate_layout,d.default_layout,d.files,loaded?.restart_required]);
+  const withPrefix=prefixInfo+html;
+  const content=JSON.stringify([id,withPrefix,d.calibrate_layout,d.default_layout,d.files,loaded?.restart_required]);
   if($('#calibrationFiles').dataset.content===content)return;
-  $('#calibrationFiles').dataset.content=content; $('#calibrationFiles').innerHTML=html;
+  $('#calibrationFiles').dataset.content=content; $('#calibrationFiles').innerHTML=withPrefix;
   for(const f of d.files||[])if(f.rows){
     const radio=[...$('#calibrationFiles').querySelectorAll('input[name=calibrationUse]')].find(x=>x.value===f.file);
     if(!radio)continue;
@@ -2534,7 +2558,7 @@ function renderCalibrationFiles(id, d) {
 function renderCalibrationReport(details){
   const root=$('#reportDetails');root.innerHTML='';if(!details)return;
   const fitted=details.fitted_on||{}, items=[];
-  for(const [key,label] of [['revision','Revision'],['model_files','Model files digest'],['model_content','Model content digest']])if(fitted[key]!=null)items.push(`<dt>${t(label)}</dt><dd>${esc(fitted[key])}</dd>`);
+  for(const [key,label] of [['revision','Revision'],['model_files','Model files digest'],['model_content','Model content digest'],['model_weights','Model weights digest']])if(fitted[key]!=null)items.push(`<dt>${t(label)}</dt><dd>${esc(textOf(fitted[key]))}</dd>`);
   if(Array.isArray(fitted.kept_shipped)&&fitted.kept_shipped.length)items.push(`<dt>${t('Kept from')}</dt><dd>${esc(fitted.kept_shipped.join(', '))}: ${esc(fitted.kept_shipped_from?.file||'—')}</dd>`);
   const rows=[];
   for(const [target,group] of Object.entries(details.thresholds||{}))for(const [type,e] of Object.entries(group?.per_type||{})){
@@ -2550,20 +2574,31 @@ const OPTION_SECTIONS=[
   ['Engine',['revision','adapter','ollama_url','ollama_model','llamacpp_url','http_parallel','quant','attn','dtype','vllm_preset','gpu_memory','vllm_fast_prefill','device','eager_attn','eager_forward','ple_offload','exit_heads','mlx_packed','prepared','compile_scope','graph_memory_gb']],
   ['MLX',['mlx_forward','mlx_compute']],
   ['Determinism & orders',['deterministic','orders','order_average','auto_tau','auto_band']],
-  ['Readout',['reread','reread_combine','reread_max_tokens','reread_image']],
+  ['Readout',['dual_reading','reread','reread_combine','reread_max_tokens','reread_image']],
   ['Batching',['max_batch','wait_ms','batch_window_ms','soam']],
-  ['Caching',['state_cache_gb','state_cache_lock','state_cache_bits','prefix_cache']],
+  ['Caching',['response_cache_mb','response_cache_ttl','state_cache_gb','state_cache_dir','state_cache_disk_gb','state_cache_match','state_cache_lock','state_cache_bits','prefix_cache']],
   ['Scheduling',['scheduler','long_lane','long_lane_gdn','long_tokens','long_share','long_slice_ms','rank_max_candidates']],
-  ['Server limits',['max_requests','request_timeout','max_body_mb','max_branches','max_prompt_mb','stall_s']],
+  ['Server limits',['max_requests','request_timeout','max_body_mb','max_branches','max_prompt_mb','stall_s','stall_exit']],
   ['Context',['layout','context_overflow','truncate_head','max_len']],
-  ['Kernels (CUDA graph engine)',['gemma_attn','llama_graph','merge','lean','tree','batches','readout_layer','template_prefix','fp8_accum']],
-  ['Quantization',['fp8_scaling','fp8_bf16_layers','quant_load','nvfp4_amax','nvfp4_scope']],
+  ['Kernels (CUDA graph engine)',['gemma_attn','llama_graph','merge','lean','tree','batches','readout_layer','template_prefix','fp8_accum','require_graph_shapes']],
+  ['Quantization',['fp8_experimental','fp8_scaling','fp8_bf16_layers','quant_load','nvfp4_amax','nvfp4_scope']],
   ['vLLM',['vllm_overlap']],
   ['Gemma 4',['global_attn']],
   ['Calibration',['strict_calibration']],
-  ['Experimental',['think','think_tokens','think_python','think_url','think_calibration','think_model','think_adapter','think_memory','think_max_len','think_log','early_exit']],
+  ['Experimental',['varloop_passes','varloop_exit_tau','think','think_tokens','think_python','think_url','think_calibration','think_model','think_adapter','think_memory','think_max_len','think_log','early_exit']],
 ];
 const OPTION_FIELDS={
+  varloop_passes:{label:'VarLoop passes (preview)',kind:'num',attrs:'min="1" step="1"',hint:'Only looped models with varloop.json use these controls.'},
+  varloop_exit_tau:{label:'VarLoop exit confidence (preview)',kind:'num',attrs:'min="0" max="1" step="any"'},
+  fp8_experimental:{label:'Experimental FP8 (accuracy trade-off)',kind:'select',values:['off','on'],hint:'Opt in only after checking accuracy for this model shape.'},
+  dual_reading:{label:'Dual reading',kind:'select',values:['auto','two-way','prefix']},
+  response_cache_mb:{label:'Response cache (MB)',kind:'num',attrs:'min="0" step="any"',placeholder:'off'},
+  response_cache_ttl:{label:'Response cache lifetime (seconds)',kind:'num',attrs:'min="0" step="any"',placeholder:'no expiry'},
+  state_cache_dir:{label:'State cache directory',kind:'text',hint:'Disk caches can contain prompt-derived data. Use a private local directory.'},
+  state_cache_disk_gb:{label:'Disk state cache limit (GB)',kind:'num',attrs:'min="0" step="any"'},
+  state_cache_match:{label:'Disk state matching',kind:'select',values:['prefix','whole'],hint:'Whole-state matching requires an uncalibrated maintenance server.'},
+  stall_exit:{label:'Exit when the Engine stalls',kind:'select',values:['off','on'],hint:'An exited model must be loaded again; basal-ui does not silently restart it.'},
+  require_graph_shapes:{label:'Required graph shapes file',kind:'text'},
   max_requests:{label:'Maximum requests',kind:'num',attrs:'min="1" step="1"'},
   request_timeout:{label:'Request timeout (seconds)',kind:'num',attrs:'min="0.001" step="any"'},
   max_body_mb:{label:'Maximum body (MB)',kind:'num',attrs:'min="0.001" step="any"'},
@@ -2662,20 +2697,21 @@ let optionsState=null, optionsSequence=0;
 const optionValue=v=>v===null||v===undefined?'':String(v);
 function optionInput(key, value) {
   const f=OPTION_FIELDS[key], id=`opt-${key}`;
+  const wordStall=key==='stall_s'&&typeof optionsState.data.defaults.stall_s==='string';
   if(f.kind==='bool')return `<label><input type="checkbox" id="${id}"${value?' checked':''}> ${esc(t(f.label))}</label>`;
   const listed=(optionsState.data.load_choices?.[key]||f.values||[]).map(v=>Array.isArray(v)?v:[v,v]);
   const input=f.kind==='select'?`<select id="${id}">${listed.map(([v,l])=>`<option value="${esc(optionValue(v))}"${optionValue(v)===optionValue(value)?' selected':''}>${esc(t(l))}</option>`).join('')}${listed.some(([v])=>optionValue(v)===optionValue(value))?'':`<option value="${esc(optionValue(value))}" selected>${esc(value)}</option>`}</select>`
     :f.kind==='band'?`<span class="controls"><input type="number" id="${id}-lo" min="0" max="1" step="0.05" value="${esc(value?.[0])}" aria-label="${esc(t(f.label))} ${t('low')}"><input type="number" id="${id}-hi" min="0" max="1" step="0.05" value="${esc(value?.[1])}" aria-label="${esc(t(f.label))} ${t('high')}"></span>`
     :f.kind==='percent'?`<span class="controls"><input type="range" id="${id}" min="0" max="100" step="1" value="${Math.round(Number(value)*100)}"><output id="${id}-out">${Math.round(Number(value)*100)}%</output></span>`
-    :`<input type="${f.kind==='num'?'number':'text'}" id="${id}" value="${esc(optionValue(value))}" placeholder="${esc(t(f.placeholder||''))}" ${key==='adapter'?'list="ownedAdapters"':''} ${f.attrs||''}>${key==='adapter'?`<datalist id="ownedAdapters">${(optionsState.data.adapters||[]).map(path=>`<option value="${esc(path)}"></option>`).join('')}</datalist><p class="muted">${t('Choose a result or enter a custom adapter path. Saved settings apply on the next load.')}</p>`:''}`;
+    :`<input type="${f.kind==='num'&&!wordStall?'number':'text'}" id="${id}" value="${esc(optionValue(value))}" placeholder="${esc(t(wordStall?'auto, off or seconds':f.placeholder||''))}" ${key==='adapter'?'list="ownedAdapters"':''} ${wordStall?'':f.attrs||''}>${key==='adapter'?`<datalist id="ownedAdapters">${(optionsState.data.adapters||[]).map(path=>`<option value="${esc(path)}"></option>`).join('')}</datalist><p class="muted">${t('Choose a result or enter a custom adapter path. Saved settings apply on the next load.')}</p>`:''}`;
   const unavailable=optionsState.data.load_choices?.[key]?.length<=1;
-  return `<label for="${f.kind==='band'?`${id}-lo`:id}">${esc(t(f.label))}</label>${input}${unavailable?`<small class="reason">${t('This option is unavailable in the installed Engine.')}</small>`:''}`;
+  return `<label for="${f.kind==='band'?`${id}-lo`:id}">${esc(t(f.label))}</label>${input}${f.hint?`<small id="${id}-hint" class="muted">${esc(t(f.hint))}</small>`:''}${unavailable?`<small class="reason">${t('This option is unavailable in the installed Engine.')}</small>`:''}`;
 }
 const optionSectionOpen=new Map();  // section title → open, as the user left it (this session)
 function renderOptionsForm(values) {
   const d=optionsState.data, list=optionsState.media?d.media_modes:d.modes, defaultMode=list.find(m=>m.default)?.mode;
   const mode=list.some(m=>m.mode===values.mode)?values.mode:defaultMode;
-  const modes=`<div class="option-modes">${list.map(m=>{const reason=ts(m.reason,m.reason_code,m.reason_params);return `<label class="option-mode${m.available?'':' unavailable'}" title="${esc(reason||'')}"><input type="radio" name="optMode" value="${esc(m.mode)}"${m.mode===mode?' checked':''}${m.available?'':' disabled'}> <span>${esc(m.mode)}${m.default?` <span class="chip">${t('default')}</span>`:''}</span>${reason?`<small>${esc(reason)}</small>`:''}</label>`;}).join('')}</div>${optionsState.media?`<p class="muted">${t('With media (--media on) the model is served with --mode eager, or with --mode vllm on an NVIDIA GPU with basal[vllm].')}</p>`:''}`;
+  const modes=`<div class="option-modes">${list.map(m=>{const reason=ts(m.reason,m.reason_code,m.reason_params)||(m.requires_fp8_experimental?t('Experimental FP8 needs opt-in for this model shape.'):'');return `<label class="option-mode${m.available?'':' unavailable'}" title="${esc(reason||'')}"><input type="radio" name="optMode" value="${esc(m.mode)}"${m.mode===mode?' checked':''}${m.available?'':' disabled'}> <span>${esc(m.mode)}${m.default?` <span class="chip">${t('default')}</span>`:''}</span>${reason?`<small>${esc(reason)}</small>`:''}</label>`;}).join('')}</div>${optionsState.media?`<p class="muted">${t('With media (--media on) the model is served with --mode eager, or with --mode vllm on an NVIDIA GPU with basal[vllm].')}</p>`:''}`;
   const experimental='<p class="muted option-note" id="optExperimentalNote"></p>';
   // collapsible sections: Engine and any section with a non-default value open, unless the user toggled it this session
   const changed=keys=>keys.some(k=>JSON.stringify(values[k])!==JSON.stringify(d.defaults[k]));
@@ -2683,6 +2719,7 @@ function renderOptionsForm(values) {
   $('#optionsForm').innerHTML=OPTION_SECTIONS.map(([title,keys])=>`<details class="option-section" data-section="${esc(title)}"${isOpen(title,keys)?' open':''}><summary>${esc(t(title))}</summary>${title==='Engine'?modes:''}<div class="option-grid">${keys.map(k=>`<div class="opt-field" data-opt="${k}"${OPTION_FIELDS[k].modes?` data-modes="${OPTION_FIELDS[k].modes.join(' ')}"`:''}${OPTION_FIELDS[k].quants?` data-quants="${OPTION_FIELDS[k].quants}"`:''}${OPTION_FIELDS[k].graphOnly?' data-graph-only':''}${OPTION_FIELDS[k].compiledGraph?' data-compiled-graph':''}${OPTION_FIELDS[k].compiledOnly?' data-compiled-only':''}>${optionInput(k,values[k])}${d.unavailable?.[k]?`<small class="option-unavailable">${esc(t(d.unavailable[k]))}</small>`:''}</div>`).join('')}</div>${title==='Experimental'?experimental:title==='Quantization'?`<p class="muted">${t('Inactive graph and quantization settings remain saved and are not passed to the engine.')}</p>`:title==='Caching'?`<p class="muted">${t('State cache reuses the longest cached prefix of growing or edited states, then computes the changed suffix. Its GB budget consumes GPU memory alongside weights and graphs; reduce it if memory is tight. No cache-hit counters are reported.')}</p>`:title==='Kernels (CUDA graph engine)'?`<p class="muted">${t('auto uses compact rows where supported. default uses padded graphs; fine captures more shapes and takes longer to start. compact needs supported attention kernels and more GPU memory (about 6 GB extra on measured RTX 3090 runs). Unsupported combinations show the engine’s refusal in the model row and Logs.')}</p>`:title==='Engine'?'<p class="muted" id="optPackedNote"></p>':''}</details>`).join('');
   $('#optionsForm').querySelectorAll('details.option-section > summary').forEach(s=>s.onclick=()=>optionSectionOpen.set(s.parentElement.dataset.section,!s.parentElement.open));  // a user's click (or Enter / Space), not the initial open
   $('#optionsForm').querySelectorAll('input[type=range]').forEach(r=>r.oninput=()=>{$(`#${r.id}-out`).textContent=`${r.value}%`;});
+  for(const [key,field] of Object.entries(OPTION_FIELDS))if(field.hint)$(`#opt-${key}`)?.setAttribute('aria-describedby',`opt-${key}-hint`);
   $('#optionsForm').onchange=()=>updateOptionVisibility();
   updateOptionVisibility();
   Object.entries(d.limits_available||{}).forEach(([key,available])=>{const el=$(`#opt-${key}`);el.disabled=!available;if(!available){el.title=t('This option is not available in the installed Engine.');el.insertAdjacentHTML('afterend',`<small>${t('This option is not available in the installed Engine.')}</small>`);}});
@@ -2691,6 +2728,13 @@ const optionModes=()=>optionsState.media?optionsState.data.media_modes:optionsSt
 function selectedOptionMode() { return $('#optionsForm input[name=optMode]:checked')?.value||optionModes().find(m=>m.default)?.mode; }
 function updateOptionVisibility() {
   const mode=selectedOptionMode(), think=optionsState.data.think||{};
+  for(const entry of optionModes().filter(item=>item.requires_fp8_experimental)){
+    const input=$(`#optionsForm input[name=optMode][value="${CSS.escape(entry.mode)}"]`), enabled=$('#opt-fp8_experimental').value==='on', label=input.closest('label'), reason=label.querySelector('small');
+    input.disabled=!enabled;
+    label.classList.toggle('unavailable',!enabled);
+    label.title=enabled?'':reason.textContent;
+    reason.hidden=enabled;
+  }
   const packed=$('#opt-mlx_packed'), packedReason=optionsState.data.mlx_packed_reason;
   const packedReasonText=ts(packedReason,optionsState.data.mlx_packed_reason_code,optionsState.data.mlx_packed_reason_params);
   packed.disabled=Boolean(packedReason)||optionsState.media||!['mlx','mlx-q8'].includes(mode);
@@ -2715,6 +2759,8 @@ function updateOptionVisibility() {
     const el=$(`#opt-${key}`), unavailable=(optionsState.data.load_choices?.[key]||[]).length<=1;
     el.disabled=unavailable; el.title=unavailable?t('This option is unavailable in the installed Engine.'):'';
   }
+  const wholeState=$('#opt-state_cache_match option[value=whole]');
+  if(wholeState)wholeState.disabled=true;
   // engine-gated options (the adapter, the engine 2.5 switches): the installed basal-serve lacks the flag
   for(const [key,reason] of Object.entries(optionsState.data.unavailable||{})){
     const el=$(`#opt-${key}`);
@@ -2735,7 +2781,7 @@ function collectOptions() {
     if((el.closest('[hidden]')&&!f.quants&&!f.graphOnly&&!f.compiledGraph)||el.disabled)continue;
     if(f.kind==='bool')out[key]=el.checked;
     else if(f.kind==='percent')out[key]=Number(el.value)===Math.round(d.defaults[key]*100)?d.defaults[key]:Number(el.value)/100;
-    else if(f.kind==='num')out[key]=el.value===''?d.defaults[key]:Number(el.value);
+    else if(f.kind==='num')out[key]=el.value===''?d.defaults[key]:key==='stall_s'&&el.type==='text'&&['auto','off'].includes(el.value.trim())?el.value.trim():Number(el.value);
     else if(f.kind==='select')out[key]=el.value===''?null:(f.numeric?Number(el.value):el.value);
     else out[key]=el.value.trim()||d.defaults[key];
   }
@@ -2773,7 +2819,7 @@ $('#optionsApply').onclick=async()=>{
   const {id,media,restart,save,data,initialMode,trigger}=optionsState, options=collectOptions(), remember=save||$('#optionsRemember').checked;
   $('#optionsApply').disabled=true;
   try{
-    const invalid=[...$('#optionsForm').querySelectorAll('input,select')].find(el=>!el.disabled&&!el.closest('[hidden]')&&(!el.checkValidity()||(['opt-reread','opt-graph_memory_gb'].includes(el.id)&&el.value!==''&&Number(el.value)<=0)));
+    const invalid=[...$('#optionsForm').querySelectorAll('input,select')].find(el=>!el.disabled&&!el.closest('[hidden]')&&(!el.checkValidity()||(['opt-reread','opt-graph_memory_gb','opt-response_cache_mb','opt-response_cache_ttl','opt-state_cache_disk_gb'].includes(el.id)&&el.value!==''&&Number(el.value)<=0)));
     if(invalid){invalid.setAttribute('aria-invalid','true');invalid.focus();throw new Error(t('Check the value of {option}.',{option:OPTION_FIELDS[invalid.id.slice(4)]?.label?t(OPTION_FIELDS[invalid.id.slice(4)].label):invalid.id}));}
     for(const [key,reason] of Object.entries(data.unavailable||{}))if(Object.hasOwn(options,key))throw new Error(t('Load option {option}: {reason}',{option:key,reason:t(reason)}));
     if(remember||data.saved&&!initialMode)await withPending('',async()=>{await api('/api/models/options',{method:'PUT',body:JSON.stringify({id,media,options:remember?options:{}})});if(id===$('#calibrationModel').value)loadCalibrations();});

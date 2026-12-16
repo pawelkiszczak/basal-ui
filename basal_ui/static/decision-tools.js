@@ -51,13 +51,21 @@
     return `<aside data-certification-evidence class="dt-evidence" aria-label="${t('Calibration evidence')}"><div class="dt-evidence-main"><h4>${t('Calibration evidence')}</h4><div class="dt-confidence"><span>${t('Confidence')}</span><strong>${confidence == null || !Number.isFinite(confidence) ? '—' : esc(pct(confidence))}</strong></div>${thresholds}<p class="dt-applicability ${applicable || taskApplicable ? 'is-applicable' : ''}"><strong>${status}</strong>${reason ? `<span>${esc(reason)}</span>` : ''}</p></div><details class="dt-calibration"><summary>${t('Active calibration facts')}</summary>${entryFacts(entry, answer)}</details></aside>`;
   }
 
-  function answerPanel(name, answer, q, entry) {
+  function tracePanel(trace, q={}) {
+    if(!trace||typeof trace!=='object')return '';
+    const candidates=Array.isArray(trace.candidates)?trace.candidates:Object.keys(trace.probabilities||{});
+    const rows=candidates.map(key=>`<tr><td><code>${esc(key)}</code>${labelOf(q,key)?` · ${esc(labelOf(q,key))}`:''}</td><td>${trace.probabilities?.[key]==null?'—':esc(pct(trace.probabilities[key]))}</td></tr>`).join('');
+    return `<details class="dt-trace"><summary>${t('Decision trace')}</summary><dl><dt>${t('Action')}</dt><dd>${esc(t(trace.action||'—'))}</dd><dt>${t('Chosen')}</dt><dd>${trace.chosen==null?'—':esc(textOf(trace.chosen))}</dd><dt>${t('Threshold')}</dt><dd>${trace.threshold==null?'—':esc(pct(trace.threshold))}</dd></dl>${trace.reason?`<p>${esc(trace.reason)}</p>`:''}${rows?`<div class="table-wrap"><table class="mini-table"><thead><tr><th>${t('Key')}</th><th>${t('Probability')}</th></tr></thead><tbody>${rows}</tbody></table></div>`:''}</details>`;
+  }
+
+  function answerPanel(name, answer, q, entry, trace) {
     q ||= {};
+    if(answer?.error)return `<article class="answer dt-answer"><h3>${esc(name)} <span class="badge fit-too_large">${t('Question error')}</span></h3><div class="error-box">${esc(typeof answer.error==='string'?answer.error:textOf(answer.error))}${answer.code?` <code>${esc(answer.code)}</code>`:''}</div>${tracePanel(trace,q)}</article>`;
     if (!answer || typeof answer !== 'object') return `<article class="answer dt-answer"><h3>${esc(name)}</h3><div class="dt-answer-layout"><div class="dt-answer-main"><pre>${esc(JSON.stringify(answer, null, 2))}</pre></div>${evidenceRail({}, q, entry)}</div></article>`;
     const type = answer.type || q.type || 'unknown', view = window.BasalUI.RESULT_VIEWS[type];
     const body = view ? view(answer, q, entry) : answer.probabilities && typeof answer.probabilities === 'object'
       ? window.BasalUI.decisionView(name, answer, q) : `<pre>${esc(JSON.stringify(answer, null, 2))}</pre>`;
-    return `<article class="answer dt-answer"><h3><span>${esc(name)}</span><span class="chip">${esc(type)}</span>${answer.experimental ? `<span class="badge experimental">${t('experimental')}</span>` : ''}</h3><div class="dt-answer-layout"><div class="dt-answer-main">${safetyStrip(answer, q, entry)}${thinkBlock(answer)}${body}</div>${evidenceRail(answer, q, entry)}</div></article>`;
+    return `<article class="answer dt-answer"><h3><span>${esc(name)}</span><span class="chip">${esc(type)}</span>${answer.experimental ? `<span class="badge experimental">${t('experimental')}</span>` : ''}</h3><div class="dt-answer-layout"><div class="dt-answer-main">${safetyStrip(answer, q, entry)}${thinkBlock(answer)}${body}${tracePanel(trace,q)}</div>${evidenceRail(answer, q, entry)}</div></article>`;
   }
 
   let sequence = 0, ready = [], readySignature = '', running = false;
@@ -71,7 +79,7 @@
 
   function renderResults(data, request, entry, mediaSnapshot) {
     const answers = data?.answers || data || {};
-    const answerHtml = Object.entries(answers).map(([name, answer]) => `<div class="dt-result"><p class="dt-used">${t('Request')}: <code>${esc(name)}</code> · ${t('Model')}: <code>${esc(request.model)}</code></p>${(data?.usage?.skipped||[]).includes(name) ? `<article class="answer"><h3>${esc(name)}</h3><span class="badge fit-tight">${t('Skipped')}</span></article>` : answerPanel(name, answer, request.questions?.[name] || {}, entry)}</div>`).join('');
+    const answerHtml = Object.entries(answers).map(([name, answer]) => `<div class="dt-result"><p class="dt-used">${t('Request')}: <code>${esc(name)}</code> · ${t('Model')}: <code>${esc(request.model)}</code></p>${(data?.usage?.skipped||[]).includes(name) ? `<article class="answer"><h3>${esc(name)}</h3><span class="badge fit-tight">${t('Skipped')}</span>${tracePanel(data?.trace?.[name],request.questions?.[name])}</article>` : answerPanel(name, answer, request.questions?.[name] || {}, entry,data?.trace?.[name])}</div>`).join('');
     const spans = typeof request.state === 'string' ? sourceSpans(answers, request) : [];
     const u = data?.usage, mediaUsage = u?.media ? ` · ${t('Media')}: ${esc(u.media.images ?? 0)} ${t('images')}, ${esc(u.media.audio ?? 0)} ${t('audio')}, ${esc(u.media.media_tokens ?? 0)} ${t('tokens')}` : '';
     const thinkUsage = u?.think_questions != null ? ` · ${t('Thought on')}: ${esc(u.think_questions)} · ${t('Output tokens')}: ${esc(u.output_tokens ?? 0)}` : '';
@@ -137,7 +145,7 @@
       if (objectError) throw objectError;
       if (!jsonMode) {
         const cardError = window.BasalUI.requestCardErrors(document.querySelectorAll('.question'), t('question'));
-        if (cardError) throw cardError;
+        if (cardError && base.errors !== 'per_question') throw cardError;
       }
     } catch (error) { setError(error.message); return; }
     const [first, second] = [...document.querySelectorAll('#decisionCompare .dt-model')].map(select => select.value), models = [first, second].map(modelById);
@@ -216,6 +224,6 @@
     }
   }
 
-  window.DecisionTools = {answerPanel, refreshModels, selectComparison, invalidateModelEvidence:()=>document.querySelectorAll('#decisionCompare .dt-model-result').forEach(window.BasalUI.invalidateModelEvidence)};
+  window.DecisionTools = {answerPanel, tracePanel, refreshModels, selectComparison, invalidateModelEvidence:()=>document.querySelectorAll('#decisionCompare .dt-model-result').forEach(window.BasalUI.invalidateModelEvidence)};
   document.addEventListener('DOMContentLoaded', () => { mount(); refreshModels(window.BasalUI.readyModels()); });
 })();
