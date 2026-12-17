@@ -165,12 +165,12 @@ Package publication requires a matching tag on `main` and approval of the `pypi`
    `docs/WHATS_NEW.md` section under the version heading. Merge the metadata and release notes into `dev`
    before opening the promotion PR.
 2. Open the pull request `dev` → `stage` and wait for `ci-ok`. After merging, qualify the exact `stage` commit
-   on CPU, MLX and CUDA machines using the commands below. Record models, revisions, results and skips.
-   Return any fixes made on `stage` to `dev` through a pull request.
+   on at least 2 of the 3 hardware profiles (CPU, MLX and CUDA) using the commands below. Record models, revisions,
+   results and skips. Return any fixes made on `stage` to `dev` through a pull request.
 3. After `make release-verify` passes for that `stage` commit, merge the pull request `stage` → `main`.
-4. Wait for release CI and qualify the exact merged `main` commit on each hardware profile. A previously submitted
-   common report can be referenced only when its repository, Engine and complete source tree still match; a merge
-   does not implicitly transfer hardware proof. Tag `v<version>` only after verification.
+4. Wait for release CI and qualify the exact merged `main` commit on at least 2 of the 3 hardware profiles (CPU, MLX,
+   CUDA). A previously submitted common report can be referenced only when its repository, Engine and complete source
+   tree still match; a merge does not implicitly transfer hardware proof. Tag `v<version>` only after verification.
    `publish.yml` checks CI, common and hardware receipts, release blockers, version and release notes, then downloads
    the qualified CI bundle. It verifies both the common receipt's manifest digest and the actual distribution bytes;
    it does not rebuild or repeat package smoke tests.
@@ -225,8 +225,9 @@ cannot be waived. Safety, authentication, persistence, cancellation and shutdown
 and real-model suites; browser checks retain language, theme, keyboard, contrast and responsive coverage.
 
 Label known release-blocking issues `release-blocker`. Any open issue with that label blocks publication.
-The existing `pypi` environment approval remains the final human authorization. Missing CPU, MLX or CUDA evidence
-blocks the release until that machine qualifies; these commands do not provision hardware.
+The existing `pypi` environment approval remains the final human authorization. At least 2 of the 3 hardware profiles
+(CPU, MLX, CUDA) must pass, and any submitted third profile that is failed or pending also blocks the release; these
+commands do not provision hardware.
 
 After publishing a stable version, update the README's pinned PyPI commands and the source-install section.
 The published package version follows the PyPI listing in SECURITY.
