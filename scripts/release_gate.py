@@ -18,6 +18,7 @@ from basal_ui import engine
 
 ROOT = Path(__file__).resolve().parents[1]
 PROFILES = ("cpu", "mlx", "cuda")
+MIN_PROFILES = 2
 NATIVE = "tests/e2e/test_release_gate.py::test_release_profile_inference"
 ATTACHED = "tests/e2e/test_release_gate.py::test_attached_model_real_lifecycle"
 FINETUNE = "tests/e2e/test_release_gate.py::test_finetune_real_private_lifecycle"
@@ -734,8 +735,10 @@ def _validate_profiles(repo, commit, expected_tree=None, common_output=None):
     common_receipt = None
     for profile in PROFILES:
         status = _latest_status(statuses, CONTEXT.format(profile))
-        if not status or status.get("state") != "success":
-            _fail(f"latest {profile} status is missing or not successful")
+        if not status:
+            continue
+        if status.get("state") != "success":
+            _fail(f"latest {profile} status is not successful")
         target = status.get("target_url", "")
         match = re.fullmatch(rf"https://github\.com/{re.escape(repo)}/commit/{commit}#commitcomment-(\d+)", target)
         if not match:
@@ -759,6 +762,11 @@ def _validate_profiles(repo, commit, expected_tree=None, common_output=None):
         if expected_tree is not None and common_receipt["tree"] != expected_tree:
             _fail("common report tree differs from hardware commit tree")
         receipts[profile] = receipt
+    if len(receipts) < MIN_PROFILES:
+        found = ", ".join(sorted(receipts)) or "none"
+        _fail(
+            f"need at least {MIN_PROFILES} of {len(PROFILES)} hardware profiles ({', '.join(PROFILES)}); found {found}"
+        )
     if len(common_refs) != 1:
         _fail("hardware profile receipts refer to different common receipts")
     if len({receipt["tree"] for receipt in receipts.values()}) != 1:

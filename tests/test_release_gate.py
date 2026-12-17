@@ -467,3 +467,54 @@ def test_common_qualification_preserves_conditional_unit_skips():
     }
     report["suites"]["unit"]["counts"] = {"pass": 1, "skip": 1, "fail": 0}
     assert gate.validate_common_report(gate._common_receipt(report))
+
+
+@pytest.mark.parametrize("present", [("cpu", "mlx"), ("mlx", "cuda"), ("cpu", "cuda")])
+def test_profile_verification_accepts_any_two_of_three_passing_profiles(monkeypatch, present):
+    comments, statuses = [], []
+    for index, profile in enumerate(present, 1):
+        report = _report(profile)
+        body = f"{gate.MARKER}\n```json\n{json.dumps(gate._receipt_payload(report))}\n```"
+        comments.append({"id": index, "body": body, "user": {"login": "operator"}})
+        statuses.append(
+            {
+                "context": gate.CONTEXT.format(profile),
+                "state": "success",
+                "creator": {"login": "operator"},
+                "target_url": f"https://github.com/owner/repo/commit/{COMMIT}#commitcomment-{index}",
+            }
+        )
+
+    monkeypatch.setattr(gate, "_gh", lambda _repo, endpoint: statuses if "/statuses?" in endpoint else [])
+    monkeypatch.setattr(gate, "_validate_common_reference", lambda *_: {"tree": TREE})
+    monkeypatch.setattr(gate, "_all_comments", lambda *_: comments)
+    assert set(gate._validate_profiles("owner/repo", COMMIT, expected_tree=TREE)) == set(present)
+
+
+def test_profile_verification_rejects_fewer_than_two_profiles_or_any_failed_third_profile(monkeypatch):
+    def make_entry(profile, index, state="success"):
+        report = _report(profile)
+        body = f"{gate.MARKER}\n```json\n{json.dumps(gate._receipt_payload(report))}\n```"
+        comment = {"id": index, "body": body, "user": {"login": "operator"}}
+        status = {
+            "context": gate.CONTEXT.format(profile),
+            "state": state,
+            "creator": {"login": "operator"},
+            "target_url": f"https://github.com/owner/repo/commit/{COMMIT}#commitcomment-{index}",
+        }
+        return comment, status
+
+    monkeypatch.setattr(gate, "_validate_common_reference", lambda *_: {"tree": TREE})
+
+    c1, s1 = make_entry("mlx", 1)
+    monkeypatch.setattr(gate, "_gh", lambda _repo, endpoint: [s1] if "/statuses?" in endpoint else [])
+    monkeypatch.setattr(gate, "_all_comments", lambda *_: [c1])
+    with pytest.raises(ValueError, match="need at least 2 of 3 hardware profiles"):
+        gate._validate_profiles("owner/repo", COMMIT, expected_tree=TREE)
+
+    c2, s2 = make_entry("cpu", 2)
+    c3, s3 = make_entry("cuda", 3, state="failure")
+    monkeypatch.setattr(gate, "_gh", lambda _repo, endpoint: [s1, s2, s3] if "/statuses?" in endpoint else [])
+    monkeypatch.setattr(gate, "_all_comments", lambda *_: [c1, c2, c3])
+    with pytest.raises(ValueError, match="latest cuda status is not successful"):
+        gate._validate_profiles("owner/repo", COMMIT, expected_tree=TREE)
