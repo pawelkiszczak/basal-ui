@@ -912,7 +912,7 @@ def _validated_download(
     if (
         not weights
         or (v.family == "attached-base" and not _attached_weights_complete(path))
-        or (v.base_repo and base_dir(v, cache_dir) is None)
+        or (v.weights_only and v.base_repo and base_dir(v, cache_dir) is None)
     ):
         return None
     return path, weights
@@ -1019,7 +1019,7 @@ def download(v: Variant, cache_dir: Path, tqdm_class=None, revision: str | None 
     from huggingface_hub import snapshot_download
 
     path = snapshot_download(v.repo, cache_dir=cache_dir, tqdm_class=tqdm_class, **download_kwargs(v, revision))
-    if v.base_repo:
+    if v.weights_only and v.base_repo:
         snapshot_download(
             v.base_repo,
             cache_dir=cache_dir,
@@ -1135,7 +1135,7 @@ def serve_args(
         args = ["--model", str(local_dir), "--mode", "eager", "--media", "on"]
         return args + {"apple": ["--device", "mps"], "cpu": ["--device", "cpu"]}.get(media_platform, [])
     args = ["--model", str(local_dir), "--mode", mode]
-    if v.base_repo and v.gguf_file:
+    if v.weights_only and v.base_repo and v.gguf_file:
         model_dir = base_dir(v, local_dir.parents[2])
         if model_dir is None:
             raise FileNotFoundError(f"base model metadata is not downloaded: {v.base_repo}")
