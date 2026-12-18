@@ -166,6 +166,8 @@ MEDIA_KINDS = {
     ("basal-omni-1.0", "mini"): ("image", "audio"),
     ("basal-omni-1.0", "max"): ("image", "audio"),
     ("basal-omni-1.0", "ultra"): ("image",),
+    ("basal-omni-2.0", "nano"): ("image", "audio"),
+    ("basal-omni-2.0", "mini"): ("image", "audio"),
 }
 # Models with recurrent-state layers (Qwen3.5: Gated DeltaNet and attention layers), text only. basal-serve 2.4 serves
 # them in --mode fast / fast-nocompile on CUDA with flash-linear-attention (gdn_graph.GDNGraphBackend), refuses

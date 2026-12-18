@@ -1379,6 +1379,7 @@ def test_the_load_options_dialog_lists_the_modes(page, text_model):
         ["off", "on"],
         ["on", "off"],
         ["auto", "on", "off"],
+        ["auto", "eager", "on", "off"],
     )
 
     for key, modes in (("gemma_attn", "fast"), ("eager_attn", "eager"), ("merge", "fast"), ("ple_offload", "eager")):
@@ -1800,11 +1801,14 @@ def test_the_tool_builder_sets_the_selection_of_several_tools(page):
 
 
 def test_the_calibration_view_imports_a_file_fitted_elsewhere(page, ui, text_model, tmp_path):
-    shipped = ui.get("/api/calibrations", params={"id": text_model["id"]})["shipped"]["file"]
+    initial = ui.get("/api/calibrations", params={"id": text_model["id"]})
+    shipped = initial["shipped"]["file"]
     manager_tab(page, "calibration")
     page.select_option("#calibrationModel", text_model["id"])
     page.fill("#calibrationImportPath", shipped)
     sync_api.expect(page.locator("#calibrationFiles table")).to_be_visible()
+    if initial["files"]:
+        sync_api.expect(page.locator("#calibrationFiles tbody tr")).to_have_count(len(initial["files"]))
     before = page.locator("#calibrationFiles .chip", has_text="imported").count()
     page.click("#importCalibration")
     sync_api.expect(page.locator("#calibrationImportPath")).to_have_value("")  # done: the field is cleared

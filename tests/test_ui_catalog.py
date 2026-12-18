@@ -352,6 +352,7 @@ def test_two_way_models_are_served_as_trained(monkeypatch):
     apple = hw("apple", "M4 Max", None, frozenset({"mlx", "mps"}), 64 * 1024**3)
     llama = _variants("Remek/basal-3.0-mini-MLX-8bit", {"model.safetensors": 1})[0]
     gemma = _variants("Remek/basal-omni-2.0-nano", {"model.safetensors": 1})[0]
+    assert gemma.media == ("image", "audio")
     assert llama.two_way and gemma.two_way and gemma.tier == "nano"
     assert not _variants("Remek/basal-omni-2.0-nano-MLX", {"model.safetensors": 1})[0].two_way
     assert not _variants("Remek/basal-3.0-mini-GGUF", {"m.gguf": 1})[0].two_way
