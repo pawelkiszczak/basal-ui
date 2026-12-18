@@ -57,6 +57,7 @@ This release adds model orchestration, scheduled inference, and new ways to buil
 - Discard stale Batch row responses when a new run or result replaces the table.
 - Keep download failures visible without disrupting status, refuse new jobs after shutdown begins, enforce memory limits
   during restarts, and reap Backend and Engine add-on test processes reliably.
+- Require cached `base_repo` metadata only for weights-only GGUF conversions, so self-contained models whose Hugging Face cards declare a training `base_model` are recognized as downloaded without caching the upstream base repository.
 
 - Keep restart memory reserved through child termination, preserve Backend restore snapshots, and let cancellation and add-on
   cleanup finish while inventory probes or descendant processes are still active.
