@@ -754,6 +754,41 @@ def test_weights_only_gguf_download_and_serve_require_base_metadata(monkeypatch,
     assert is_downloaded(v, tmp_path, "deadbeef") is None
 
 
+def test_self_contained_model_with_card_base_model_does_not_require_base_metadata(monkeypatch, tmp_path):
+    v = Variant(
+        "Remek/basal-2.0-mini",
+        "Remek/basal-2.0-mini",
+        "basal-2.0",
+        "mini",
+        "bf16",
+        "bf16",
+        None,
+        12,
+        False,
+        author="Remek",
+        base_repo="speakleash/Bielik-1.5B-v3.0-Instruct",
+        weights_only=False,
+    )
+    snapshot = tmp_path / "models--Remek--basal-2.0-mini" / "snapshots" / ("a" * 40)
+    snapshot.mkdir(parents=True)
+    (snapshot / "model.safetensors").write_bytes(b"weights")
+    calls = []
+
+    def snapshot_download(repo, **kwargs):
+        calls.append((repo, kwargs))
+        if repo != v.repo:
+            raise FileNotFoundError(repo)
+        return str(snapshot)
+
+    monkeypatch.setattr("huggingface_hub.snapshot_download", snapshot_download)
+    assert download(v, tmp_path) == str(snapshot)
+    assert [repo for repo, _ in calls] == [v.repo]
+    calls.clear()
+    assert is_downloaded(v, tmp_path) == snapshot
+    assert [repo for repo, _ in calls] == [v.repo]
+    assert serve_args(v, snapshot, "eager") == ["--model", str(snapshot), "--mode", "eager"]
+
+
 def test_weights_only_gguf_without_a_base_model_is_not_runnable():
     gguf_hw = hw(engines=frozenset({"gguf"}))
     (orphan,) = _variants("pawelkiszczak/basal-1.0-4.5B-GGUF", {"model-Q8_0.gguf": 12}, "pawelkiszczak")
