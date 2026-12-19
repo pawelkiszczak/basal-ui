@@ -1807,8 +1807,9 @@ def test_the_calibration_view_imports_a_file_fitted_elsewhere(page, ui, text_mod
     page.select_option("#calibrationModel", text_model["id"])
     page.fill("#calibrationImportPath", shipped)
     sync_api.expect(page.locator("#calibrationFiles table")).to_be_visible()
-    if initial["files"]:
-        sync_api.expect(page.locator("#calibrationFiles tbody tr")).to_have_count(len(initial["files"]))
+    expected_rows = len(initial["files"]) + (1 if initial.get("shipped") else 0)
+    if expected_rows:
+        sync_api.expect(page.locator("#calibrationFiles tbody tr")).to_have_count(expected_rows)
     before = page.locator("#calibrationFiles .chip", has_text="imported").count()
     page.click("#importCalibration")
     sync_api.expect(page.locator("#calibrationImportPath")).to_have_value("")  # done: the field is cleared
@@ -2105,34 +2106,40 @@ def test_manager_library_shows_inference_in_flight_and_idle_otherwise(page, text
     sync_api.expect(rows).to_have_count(1)
     sync_api.expect(rows.first).to_contain_text("Idle")
     assert page.locator("#inferenceNow .status-dot.active").count() == 0
-    page.evaluate(ANSWERING, [text_model["id"], True])
-    sync_api.expect(rows).to_have_count(2)
-    sync_api.expect(rows.nth(0)).to_contain_text(text_model["id"])
-    sync_api.expect(rows.nth(0)).to_contain_text("2 running · 1 queued · Playground 1 · API server 1 · longest 2.4 s")
-    sync_api.expect(rows.nth(1)).to_contain_text("Batch")
-    sync_api.expect(rows.nth(1)).to_contain_text("3 / 10")
-    assert page.locator("#inferenceNow .status-dot.active").count() == 2
-    sync_api.expect(
-        page.locator(f'#loadedModels .model-row:has-text("{text_model["id"]}") .status-dot.active')
-    ).to_have_count(1)
-    sync_api.expect(page.locator("#footerState")).to_contain_text("1 answering")
-    assert "active" in page.locator("#footerDot").get_attribute("class")
-    # basal-serve's counters not read yet (zeros) while basal-ui waits on requests: the requests are what is shown
-    page.evaluate(
-        """m => { const s = structuredClone(statusCache); const x = s.models.find(y => y.id === m);
-      x.inflight = [{source: 'playground', seconds: 0.5}, {source: 'playground', seconds: 0.2}];
-      x.health = {reachable: true, running: 0, queued: 0}; s.jobs = {}; renderStatus(s); clearTimeout(pollTimer); }""",
-        text_model["id"],
-    )
-    sync_api.expect(rows).to_have_count(1)
-    sync_api.expect(rows.first).to_contain_text("2 requests · Playground 2 · longest 0.5 s")
-    assert "running" not in rows.first.inner_text()
-    page.evaluate(
-        """m => { const s = structuredClone(statusCache); const x = s.models.find(y => y.id === m);
-      x.inflight = []; x.health = {reachable: true, running: 0, queued: 0}; s.jobs = {}; renderStatus(s); clearTimeout(pollTimer); }""",
-        text_model["id"],
-    )
-    sync_api.expect(rows).to_have_count(1)
+    page.route("**/api/status", lambda r: r.abort())
+    try:
+        page.evaluate(ANSWERING, [text_model["id"], True])
+        sync_api.expect(rows).to_have_count(2)
+        sync_api.expect(rows.nth(0)).to_contain_text(text_model["id"])
+        sync_api.expect(rows.nth(0)).to_contain_text(
+            "2 running · 1 queued · Playground 1 · API server 1 · longest 2.4 s"
+        )
+        sync_api.expect(rows.nth(1)).to_contain_text("Batch")
+        sync_api.expect(rows.nth(1)).to_contain_text("3 / 10")
+        assert page.locator("#inferenceNow .status-dot.active").count() == 2
+        sync_api.expect(
+            page.locator(f'#loadedModels .model-row:has-text("{text_model["id"]}") .status-dot.active')
+        ).to_have_count(1)
+        sync_api.expect(page.locator("#footerState")).to_contain_text("1 answering")
+        assert "active" in page.locator("#footerDot").get_attribute("class")
+        # basal-serve's counters not read yet (zeros) while basal-ui waits on requests: the requests are what is shown
+        page.evaluate(
+            """m => { const s = structuredClone(statusCache); const x = s.models.find(y => y.id === m);
+          x.inflight = [{source: 'playground', seconds: 0.5}, {source: 'playground', seconds: 0.2}];
+          x.health = {reachable: true, running: 0, queued: 0}; s.jobs = {}; renderStatus(s); clearTimeout(pollTimer); }""",
+            text_model["id"],
+        )
+        sync_api.expect(rows).to_have_count(1)
+        sync_api.expect(rows.first).to_contain_text("2 requests · Playground 2 · longest 0.5 s")
+        assert "running" not in rows.first.inner_text()
+        page.evaluate(
+            """m => { const s = structuredClone(statusCache); const x = s.models.find(y => y.id === m);
+          x.inflight = []; x.health = {reachable: true, running: 0, queued: 0}; s.jobs = {}; renderStatus(s); clearTimeout(pollTimer); }""",
+            text_model["id"],
+        )
+        sync_api.expect(rows).to_have_count(1)
+    finally:
+        page.unroute("**/api/status")
     sync_api.expect(rows.first).to_contain_text("Idle")
     assert page.locator(".status-dot.active").count() == 0
     assert "answering" not in page.locator("#footerState").inner_text()
