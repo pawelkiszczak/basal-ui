@@ -889,10 +889,9 @@ def main(argv=None):
         else:
             result = verify(args.commit, args.repo, args.branch, args.qualification_sha256)
             if args.github_output:
-                _write_json(
-                    args.github_output,
-                    {key: result[key] for key in ("run_id", "tree", "manifest_sha256")},
-                )
+                with Path(args.github_output).open("a", encoding="utf-8") as handle:
+                    for key in ("run_id", "tree", "manifest_sha256"):
+                        handle.write(f"{key}={result[key]}\n")
         return 0
     except (ValueError, OSError, SystemExit) as exc:
         print(f"release gate: {exc}", file=sys.stderr)

@@ -518,3 +518,20 @@ def test_profile_verification_rejects_fewer_than_two_profiles_or_any_failed_thir
     monkeypatch.setattr(gate, "_all_comments", lambda *_: [c1, c2, c3])
     with pytest.raises(ValueError, match="latest cuda status is not successful"):
         gate._validate_profiles("owner/repo", COMMIT, expected_tree=TREE)
+
+
+def test_verify_cli_writes_github_output_key_value_lines(tmp_path, monkeypatch):
+    output = tmp_path / "github_output"
+    output.write_text("existing=1\n", encoding="utf-8")
+    monkeypatch.setattr(
+        gate,
+        "verify",
+        lambda commit, repo, branch, sha: {
+            "run": {"id": 987},
+            "run_id": 987,
+            "tree": TREE,
+            "manifest_sha256": "f" * 64,
+        },
+    )
+    assert gate.main(["verify", "--commit", COMMIT, "--repo", "owner/repo", "--github-output", str(output)]) == 0
+    assert output.read_text(encoding="utf-8") == (f"existing=1\nrun_id=987\ntree={TREE}\nmanifest_sha256={'f' * 64}\n")
