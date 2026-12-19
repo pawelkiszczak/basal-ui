@@ -52,15 +52,15 @@ class UI:
         self.port = free_port()
         self.url = f"http://127.0.0.1:{self.port}"
         self.http = httpx.Client(base_url=self.url, timeout=600)
-        log = open(self.root / "basal-ui.log", "a")  # noqa: SIM115 — kept open for the process
         env = {**os.environ, "BASAL_UI_CONFIG": str(self.settings)}
-        self.proc = subprocess.Popen(
-            [sys.executable, "-m", "basal_ui.app", "--port", str(self.port)],
-            cwd=ROOT,
-            env=env,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-        )
+        with open(self.root / "basal-ui.log", "a") as log:
+            self.proc = subprocess.Popen(
+                [sys.executable, "-m", "basal_ui.app", "--port", str(self.port)],
+                cwd=ROOT,
+                env=env,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+            )
         try:
             deadline = time.monotonic() + 180
             while time.monotonic() < deadline:
@@ -68,8 +68,10 @@ class UI:
                     raise RuntimeError(f"basal-ui exited ({self.proc.returncode}): {self.root / 'basal-ui.log'}")
                 try:
                     if self.http.get("/api/status").status_code == 200:
-                        if os.environ.get("BASAL_E2E_MODELS_DIR"):
-                            self.put("/api/settings", {"models_dir": os.environ["BASAL_E2E_MODELS_DIR"]})
+                        if models_dir := os.environ.get("BASAL_E2E_MODELS_DIR"):
+                            directory = str(Path(models_dir).expanduser().resolve())
+                            if self.get("/api/settings")["models_dir"] != directory:
+                                self.put("/api/settings", {"models_dir": directory})
                         return self
                 except httpx.HTTPError:
                     pass
@@ -181,7 +183,12 @@ class UI:
     def run_job(self, path, body, kind, timeout=LOAD_TIMEOUT):
         """Start a job, wait for it; -> its final state, which must be done."""
         self.post(path, body)
-        job = self.wait_job(kind, timeout)
+        try:
+            job = self.wait_job(kind, timeout)
+        except AssertionError:
+            self.delete(path)
+            self.wait_job(kind)
+            raise
         assert job["phase"] in ("done", "done_with_warnings"), f"{kind} ended {job['phase']}: {job['error']}"
         return job
 
@@ -251,8 +258,25 @@ def long_state(tokens):
 
 
 def context_of(entry):
-    """The context policy a child reports in GET /v1/models; the test is skipped on an engine that reports none
-    (basal 2.4.1; proposed upstream with the certified thresholds)."""
-    if "context" not in (entry or {}):
-        pytest.skip("the engine's GET /v1/models reports no context policy")
+    """The context policy, including an unknown limit when the child does not report one."""
     return entry["context"]
+
+
+def verified_context(model):
+    """Compare reported metadata with the actual child when the child supplies it."""
+    response = httpx.get(model["base_url"] + "/v1/models", timeout=10)
+    response.raise_for_status()
+    child = response.json()["models"][0]
+    entry = model["entry"]
+    for key in ("context", "certified"):
+        if key in child:
+            assert entry[key] == child[key], f"UI changed the child's {key}"
+    print(f"{model['id']}: child context={child.get('context')}, UI context={entry.get('context')}")
+    return context_of(entry)
+
+
+def known_context_limit(model):
+    limit = verified_context(model)["limit"]
+    if limit is None:
+        pytest.skip("the model's context limit is not reported")
+    return limit

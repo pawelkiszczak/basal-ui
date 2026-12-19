@@ -1,5 +1,6 @@
 """The API server's System One checks and OpenAI Decisions translation in front of a stock basal-serve child."""
 
+import base64
 import hashlib
 import json
 
@@ -18,16 +19,21 @@ REAL_CLIENT = httpx.AsyncClient
 
 
 class Child:
-    """basal-serve 2.4.1 over HTTP: POST /v1/systemone answers each question, or {"error"} with its status."""
+    """basal-serve over HTTP: POST /v1/systemone answers each question, or {"error"} with its status (2.4.1); with
+    `code` the error body also carries the engine's code (2.5.0)."""
 
-    def __init__(self, fail=None):
+    def __init__(self, fail=None, status=None, code=None):
         self.fail, self.requests = fail, []
+        self.status, self.code = status, code
 
     def __call__(self, request):
         body = json.loads(request.content)
         self.requests.append(body)
         if self.fail:
-            return httpx.Response(422 if self.fail == "value" else 500, json={"error": f"{self.fail} failure"})
+            status = self.status or (422 if self.fail == "value" else 500)
+            return httpx.Response(
+                status, json={"error": f"{self.fail} failure", **({"code": self.code} if self.code is not None else {})}
+            )
         answers = {}
         for name, q in body["questions"].items():
             if q["type"] == "noul":
@@ -120,6 +126,40 @@ def test_systemone_codes_request_ids_and_alias_media(make):
         rejected = post(invalid, "/v1/systemone", {"state": "hi", "questions": {"q": {"type": "noul"}}})
         assert rejected.status_code == 422 and rejected.json()["code"] == "INVALID_REQUEST"
         assert rejected.json()["detail"][0]["msg"] == "value failure"
+
+
+@pytest.mark.parametrize("path", ["/v1/systemone", "/v1/decisions"])
+@pytest.mark.parametrize(
+    "child,code",
+    [
+        (Child("busy", status=503, code="STARTING"), "STARTING"),  # 2.5.0: the engine's code
+        (Child("busy", status=503), "OUT_OF_MEMORY"),  # 2.4.1: from the status
+        (Child("busy", status=503, code=""), "OUT_OF_MEMORY"),
+        (Child("odd", status=418), "UPSTREAM_ERROR"),
+    ],
+)
+def test_a_child_error_keeps_its_status_and_the_engine_code_when_it_gives_one(make, child, code, path):
+    c, _ = make(child)
+    body = (
+        {"state": "hi", "questions": {"q": {"type": "noul"}}}
+        if path == "/v1/systemone"
+        else {"input": "hi", "questions": [{"type": "predicate", "instructions": "valid?"}]}
+    )
+    with c:
+        r = post(c, path, body)
+    assert r.status_code == child.status
+    error = r.json()
+    if path == "/v1/systemone":
+        assert (error["error"], error["code"]) == (f"{child.fail} failure", code)
+    else:
+        assert (error["error"]["message"], error["error"]["code"]) == (f"{child.fail} failure", code)
+
+
+def test_a_child_error_that_is_not_json_keeps_its_text_and_status(make):
+    c, _ = make(lambda request: httpx.Response(502, text="Bad Gateway"))
+    with c:
+        r = post(c, "/v1/systemone", {"state": "hi", "questions": {"q": {"type": "noul"}}})
+    assert r.status_code == 502 and r.json() == {"error": "Bad Gateway", "code": "UPSTREAM_ERROR"}
 
 
 @pytest.mark.parametrize(
@@ -257,6 +297,118 @@ def test_oversized_or_too_many_alias_media_are_rejected_before_decoding(make, mo
             == 422
         )
     assert child.requests == []
+
+
+@pytest.mark.parametrize("size", [20 * 1024 * 1024 - 1, 20 * 1024 * 1024])
+def test_base64_media_limit_accepts_exact_decoded_boundary(size):
+    from basal_ui.compat import _decoded_size
+
+    encoded = base64.b64encode(b"\0" * size).decode("ascii")
+    assert _decoded_size(encoded, 422, "media data") == size
+
+
+@pytest.mark.parametrize("media", [7, True, "aGk=", 0, False, "", {}])
+def test_non_list_media_is_a_typed_request_error(make, media):
+    c, child = make()
+    request = {"state": "x", "questions": {"q": {"type": "noul"}}, "media": media}
+    with c:
+        response = post(c, "/v1/systemone", request)
+    assert response.status_code == 422
+    assert response.json()["code"] == "INVALID_REQUEST"
+    assert child.requests == []
+
+
+@pytest.mark.parametrize("media", [None, []])
+def test_null_and_empty_list_media_are_accepted(make, media):
+    c, child = make()
+    request = {"state": "x", "questions": {"q": {"type": "noul"}}, "media": media}
+    with c:
+        response = post(c, "/v1/systemone", request)
+    assert response.status_code == 200
+    assert child.requests[0]["media"] == media
+
+
+@pytest.mark.parametrize("mime", ["audio/wav", "video/mp4", "text/plain"])
+def test_data_url_mime_must_match_declared_media_type(make, mime):
+    c, child = make()
+    request = {
+        "input": [{"role": "user", "content": [{"type": "input_image", "image_url": f"data:{mime};base64,aGk="}]}]
+    }
+    with c:
+        response = post(c, "/v1/decisions", {**request, "questions": [{"type": "predicate", "instructions": "q"}]})
+        systemone = post(
+            c,
+            "/v1/systemone",
+            {
+                "state": "x",
+                "questions": {"q": {"type": "noul"}},
+                "media": [{"type": "image", "data": f"data:{mime};base64,aGk="}],
+            },
+        )
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "INVALID_REQUEST"
+    assert systemone.status_code == 422 and systemone.json()["code"] == "INVALID_REQUEST"
+    assert child.requests == []
+
+
+def test_uppercase_image_mime_is_accepted_on_both_api_shapes(make):
+    c, child = make()
+    data_url = "data:IMAGE/PNG;base64,aGk="
+    systemone = {"state": "x", "questions": {"q": {"type": "noul"}}, "media": [{"type": "image", "data": data_url}]}
+    decisions = {
+        "input": [{"role": "user", "content": [{"type": "input_image", "image_url": data_url}]}],
+        "questions": [{"type": "predicate", "instructions": "q"}],
+    }
+    with c:
+        one = post(c, "/v1/systemone", systemone)
+        decision = post(c, "/v1/decisions", decisions)
+    assert one.status_code == decision.status_code == 200
+    assert child.requests[0]["media"] == [{"type": "image", "data": data_url}]
+    assert child.requests[1]["media"] == [{"type": "image", "data": "aGk="}]
+
+
+def test_empty_decisions_question_name_is_rejected_at_request_boundary(make):
+    c, child = make()
+    with c:
+        response = post(
+            c,
+            "/v1/decisions",
+            {"input": "x", "questions": [{"type": "predicate", "name": "", "instructions": "is this true?"}]},
+        )
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "INVALID_REQUEST"
+    assert child.requests == []
+
+
+def test_decisions_response_translation_does_not_decode_media(monkeypatch):
+    from basal_ui import compat
+
+    original = {
+        "state": "x",
+        "questions": {"pick": {"type": "choice", "instructions": "choose", "criteria": {"a": "A", "b": "B"}}},
+        "media": [{"type": "image", "data": "aGk="}],
+    }
+
+    def fail_decode(*args, **kwargs):
+        raise AssertionError("response translation must not decode request media")
+
+    monkeypatch.setattr(compat.base64, "b64decode", fail_decode)
+    result = compat.decisions_to_systemone(
+        {
+            "model": MODEL,
+            "answers": [
+                {
+                    "type": "choice",
+                    "name": "pick",
+                    "choice": "a",
+                    "probabilities": [{"value": "a", "probability": 0.75}, {"value": "b", "probability": 0.25}],
+                    "confidence": 0.75,
+                }
+            ],
+        },
+        original,
+    )
+    assert result["answers"]["pick"]["choice"] == "a"
 
 
 def test_decision_unsupported_parameter_and_remote_image(make):

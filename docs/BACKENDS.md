@@ -11,7 +11,7 @@ compatible with those modes, even when their backend dependencies are installed.
 
 ## Setup
 
-Backend setup guidance offers copyable commands and official documentation; it does not run those commands. The separate **Engine add-ons** controls below can install the Engine's declared `media` and `gguf` dependencies. Commands for MLX, llama.cpp and TPU target the displayed Python interpreter; use the platform installer for PyTorch/ROCm. vLLM and SGLang need separate environments: install the engine and basal-ui in that environment, then launch basal-ui there. Restart after installing dependencies; Refresh alone does not replace already imported packages in the main app.
+Backend setup guidance offers copyable commands and official documentation; it does not run those commands. The separate **Engine add-ons** controls below can install the Engine's declared `media`, `gguf` and `finetune` dependencies. Commands for MLX, llama.cpp and TPU target the displayed Python interpreter; use the platform installer for PyTorch/ROCm. vLLM and SGLang need separate environments: install the engine and basal-ui in that environment, then launch basal-ui there. Restart after installing dependencies; Refresh alone does not replace already imported packages in the main app.
 
 Basal integration limits may be narrower than upstream engine support. For example, this integration uses MLX on Apple Silicon and vLLM/SGLang on NVIDIA Linux. Commands follow this repository's installation constraints; consult [INSTALL.md](https://github.com/rkinas/basal/blob/main/docs/INSTALL.md) and the relevant upstream documentation before changing an environment:
 
@@ -25,7 +25,7 @@ Basal integration limits may be narrower than upstream engine support. For examp
 
 ## Installing Engine add-ons
 
-**Engine add-ons** on this page offers **media** (image/audio) and **gguf** (in-process llama.cpp), when declared by
+**Engine add-ons** on this page offers **media** (image/audio), **gguf** (in-process llama.cpp) and **finetune** (LoRA training), when declared by
 the installed Engine. It shows the exact Python environment, Engine version/source identity and install command.
 It requires `uv` and an isolated virtual environment; it does not install into the system Python.
 
@@ -33,11 +33,13 @@ Stop all loaded models, requests, downloads and jobs, then choose **Install** an
 cancellable background job with logs. Fleet maintenance and the shared job-start lock reject new model operations
 while packages change. Other applications using the same interpreter are not stopped: use a dedicated environment.
 
-The installer reads the selected extra's requirements from the **currently installed Engine metadata**. It never
-requests `basal` from PyPI, refetches the Engine source, switches to the UI's default Engine pin or changes its version.
-Exact constraints preserve all already-installed package versions, including the existing Torch stack; conflicting
-requirements fail rather than upgrading or downgrading them. The displayed PEP 610 fingerprint identifies metadata,
-not a downloaded archive checksum. Direct-URL/self-referencing extra requirements are refused.
+The installer reads the selected extra's requirements from the **currently installed Engine metadata** (`basal-engine`,
+or `basal` for a 2.x release). It never requests the Engine from PyPI, refetches the Engine source, switches to the
+UI's default Engine pin or changes its version. Exact constraints preserve all already-installed package versions,
+including the existing Torch stack; conflicting requirements fail rather than upgrading or downgrading them. The
+displayed source identity is the PEP 610 fingerprint of a direct install, or the name and version of an install from
+a package index; it is metadata, not a downloaded archive checksum. Direct-URL/self-referencing extra requirements
+are refused.
 
 UI installation does not edit `pyproject.toml` or `uv.lock`; a later `uv sync` / `make install` can remove these
 additional dependencies. Stop/restart the app around environment maintenance and reinstall the extras as needed.

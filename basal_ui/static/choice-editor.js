@@ -8,7 +8,7 @@
     moveUp: 'Move option up', moveDown: 'Move option down', remove: 'Remove option',
     invalidKey: 'Option keys must be non-blank and unique.'
   };
-  const tr = key => typeof window.t === 'function' ? window.t(labels[key]) : labels[key];
+  const tr = key => typeof window.BasalUI.t === 'function' ? window.BasalUI.t(labels[key]) : labels[key];
   const display = value => value == null ? '' : typeof value === 'string' ? value : JSON.stringify(value) ?? '';
   let nextRowId = 1;
   const row = (key, originalKey, value) => ({ id: nextRowId++, key, originalKey, description: display(value), originalValue: value });
@@ -43,7 +43,7 @@
 
     const currentOutcomes = () => Array.isArray(card._costOutcomes) ? [...card._costOutcomes] : [];
     const remapCostColumns = () => {
-      if (type !== 'act' || typeof window.readCostRows !== 'function') return;
+      if (type !== 'act' || typeof window.BasalUI.readCostRows !== 'function') return;
       const oldOutcomes = currentOutcomes();
       if (!oldOutcomes.length) return;
       const byId = new Map(rows.map(item => [item.id, item]));
@@ -53,7 +53,7 @@
         const item = byId.get(identity);
         if (item) remapped.set(outcome, item.key);
       });
-      const costRows = window.readCostRows(card);
+      const costRows = window.BasalUI.readCostRows(card);
       card._costRows = costRows.map(item => ({
         ...item,
         costs: Object.fromEntries(Object.entries(item.costs).map(([outcome, value]) => [remapped.get(outcome) ?? outcome, value]))
@@ -102,6 +102,11 @@
         host.classList.add('choice-editor-read-only');
         host.querySelectorAll('input,button').forEach(control => { control.disabled = true; });
       }
+      updateErrors();
+      if (Number.isInteger(focusIndex)) {
+        const target = host.querySelectorAll('.choice-editor-key')[focusIndex] ?? host.querySelector('.choice-editor-add');
+        target?.focus();
+      }
     };
     const syncFromSource = () => {
       const lines = source.value.split('\n').map(line => line.trim()).filter(Boolean);
@@ -120,10 +125,11 @@
           originalValue: old && old.description === description ? old.originalValue : undefined };
       });
       render();
+      updateErrors();
       if (!errors.length) {
         remapCostColumns();
         validOutcomes = rows.map(item => item.key);
-        if (type === 'act' && typeof window.renderCostMatrix === 'function') window.renderCostMatrix(card);
+        if (type === 'act' && typeof window.BasalUI.renderCostMatrix === 'function') window.BasalUI.renderCostMatrix(card);
         rememberCostRows();
       }
     };
@@ -144,10 +150,16 @@
         rows.push({ id: nextRowId++, key: '', originalKey: '', description: '', originalValue: undefined });
         render(rows.length - 1); syncSource();
       } else if (event.target.closest('.choice-editor-remove') && rowEl) {
-        rows.splice(Number(rowEl.dataset.row), 1); render(); syncSource();
+        rows.splice(Number(rowEl.dataset.row), 1); render(Math.min(Number(rowEl.dataset.row), rows.length - 1)); syncSource();
       } else if (event.target.matches('.choice-editor-move') && rowEl) {
-        const index = Number(rowEl.dataset.row), next = index + Number(event.target.dataset.direction);
-        if (next >= 0 && next < rows.length) { [rows[index], rows[next]] = [rows[next], rows[index]]; render(); syncSource(); }
+        const direction = Number(event.target.dataset.direction), index = Number(rowEl.dataset.row), next = index + direction;
+        if (next >= 0 && next < rows.length) {
+          [rows[index], rows[next]] = [rows[next], rows[index]];
+          render(next);
+          syncSource();
+          const moveButton = host.querySelectorAll('.choice-editor-row')[next]?.querySelector(`[data-direction="${direction}"]`);
+          (moveButton && !moveButton.disabled ? moveButton : host.querySelectorAll('.choice-editor-key')[next])?.focus();
+        }
       }
     });
     source.addEventListener('input', () => { if (!writingSource) syncFromSource(); });
