@@ -1,6 +1,7 @@
 """Hover and touch behavior on mounted controls with synthetic media and History."""
 
 import base64
+import time
 
 import pytest
 
@@ -42,6 +43,11 @@ def check_pointer(page, control, touch, path):
     else:
         control.hover()
     after = appearance(control)
+    if not touch:
+        deadline = time.monotonic() + 3.0
+        while after == before and time.monotonic() < deadline:
+            page.wait_for_timeout(50)
+            after = appearance(control)
     assert (before == after) is touch, (before, after)
     control.screenshot(path=str(path))
 
