@@ -5,6 +5,7 @@ run, load it, ask typed questions with calibrated confidence, and serve it to yo
 
 [![Release CI](https://github.com/pawelkiszczak/basal-ui/actions/workflows/release-ci.yml/badge.svg?branch=stage)](https://github.com/pawelkiszczak/basal-ui/actions/workflows/release-ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/basal-ui)](https://pypi.org/project/basal-ui/)
+[![Downloads](https://img.shields.io/pepy/dt/basal-ui)](https://pepy.tech/projects/basal-ui)
 [![Python](https://img.shields.io/badge/python-3.10%E2%80%933.13-blue)](https://pypi.org/project/basal-ui/)
 [![Engine](https://img.shields.io/badge/engine-basal%20%3E%3D2.4.1%2C%3C3.0.5-6b5b95)](https://github.com/rkinas/basal)
 [![License](https://img.shields.io/github/license/pawelkiszczak/basal-ui)](LICENSE)
